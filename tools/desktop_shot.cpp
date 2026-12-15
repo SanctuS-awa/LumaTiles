@@ -109,8 +109,8 @@ RECT arrange(widgets::State& state){
     const auto& work=info.rcWork;
     Area space;
     for(bool compact:{false,true})for(int zoom:{120,100,85,75}){
-        auto large=widgets::measure(work,dpi,zoom,2);
-        auto square=widgets::measure(work,dpi,zoom,0);
+        auto large=widgets::measure(work,dpi,zoom,2,false);
+        auto square=widgets::measure(work,dpi,zoom,0,false);
         int step=large.w-square.w, pad=large.pad+6;
         int width=large.w+2*pad+(compact?0:step);
         int height=square.h+step*(compact?2:1)+2*pad;
@@ -200,6 +200,7 @@ int wmain(int argc,wchar_t** argv){
         fs::path exe=fs::absolute(argv[1]),out=fs::absolute(argv[2]),data=out/L"data";
         check(fs::is_regular_file(exe)&&!_wcsicmp(exe.filename().c_str(),L"LumaTiles.exe"),"expected LumaTiles.exe");
         widgets::State state;
+        state.slots[int(widgets::Kind::Music)].visible=false; // Keep the four-card README layout.
         state.tasks={{L"给绿萝浇水"},{L"整理旅行照片"},{L"傍晚去湖边散步"},{L"买一束鲜花",true}};
         RECT crop=arrange(state);
         dock::Config config;config.hidden=true;

@@ -17,10 +17,29 @@ class SettingsWindow {
         DockSize=10, Material=20, Top=30, Left, Right, WallpaperMode=40,
         Pins=1100, Up, Down, Unpin, Analog=1110, Digital, ThisMonth, Done, Minimize,
         Navigation=1200, ClockPreview=1210, DockPreview, HideDock=1220,
-        Theme=1230, Accent=1240, Back=1250, Forward, Search, Zoom, ClearSearch
+        Theme=1230, Accent=1240, Back=1250, Forward, Search, Zoom, ClearSearch,
+        WidgetTab=1300, WidthChoice=1310,
+        DateGrid=1320, DatePrevious, DateNext, DateToday, DateTitle, DateSave,
+        DateCancel, DateList, DateRemove, DateEdit
     };
     enum Page { Look, Dock, Apps, Widgets, All };
-    enum class Style { Button, Primary, Link, Segment, Switch, Danger, Nav, Caption, Preview, Swatch, Scheme, Slider, History };
+    enum class Style { Button, Primary, Link, Segment, Switch, Danger, Nav, Caption, Preview, Swatch, Scheme, Slider, History, Tint, Calendar };
+    enum WidgetPane { General, Sizes, Dates };
+    WidgetPane widgetPane=General;
+    HWND dateTitle{},dateList{};
+    SYSTEMTIME selectedDay{};
+    int editingDate=-1;
+    bool confirmDelete=false;
+    void resetDateEditor();
+    void changeMonth(int delta);
+    void selectDay(int day);
+    bool dateGridInput(UINT msg,WPARAM wp,LPARAM lp);
+    void updateDateActions();
+    void dateCommand(int id);
+    void drawDateGrid(HWND w,HDC out);
+    void drawDateRow(const DRAWITEMSTRUCT& item);
+    void drawWidgetPane(HDC out);
+    std::wstring dateName() const;
     struct Control {
         HWND hwnd;
         Style style;
@@ -33,6 +52,10 @@ class SettingsWindow {
         COLORREF canvas,card,ink,muted,line,field,accent,onAccent,tint,hover,off,danger;
     } colors{};
     static constexpr int width=836,height=590;
+    // The sidebar follows the window inset. Groups and their nested items
+    // use the next two sizes. Tracks and knobs remain true capsules.
+    static constexpr int windowRadius=27,railInset=9,railRadius=windowRadius-railInset;
+    static constexpr int groupRadius=14,itemRadius=8;
     static constexpr int navX=17,navY=174,navW=198,navH=37;
     static constexpr int contentX=248,contentW=560;
     static constexpr UINT_PTR springTimer=141,minuteTimer=142;
@@ -86,6 +109,10 @@ class SettingsWindow {
     HWND hwnd{},list{},hovered{};
     ULONG_PTR token{};
     HBRUSH listBrush{};
+    struct ScaledIcon {
+        std::unique_ptr<HICON__,decltype(&DestroyIcon)> image{nullptr,DestroyIcon};
+        int pixels{};
+    } logo,smallIcon;
     HFONT body{},heading{},smallFont{},captionFont{},glyph{},titleFont{},brand{},digits{},symbol{};
     int dpi=96;
     bool drop=false,dropping=false,ready=false,dark=false,contrast=false,clockDown=false;
@@ -96,6 +123,7 @@ class SettingsWindow {
     RECT rect(int x,int y,int w,int h)const {return {px(x),px(y),px(x+w),px(y+h)};}
     HWND child(int id) const {return GetDlgItem(hwnd,id);}
     void create();
+    void applyContour();
     void arrange(const RECT* suggested=nullptr);
     void navigate(Page next,bool focus,bool record=true);
     void showControls();
@@ -125,6 +153,7 @@ public:
     explicit SettingsWindow(App& owner);
     ~SettingsWindow();
     bool show();
+    void focusMaterial();
     void close();
     void sync();
     void resetGraphics();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Settings.h"
 #include <windows.h>
 #include <functional>
 #include <string>
@@ -11,7 +12,7 @@ namespace dock {
 
 struct Config {
     std::vector<std::wstring> paths;
-    int size = 1, material = 0;
+    int size = 1, material = 2; // Thick on first launch. Legacy files contain their own preset.
     std::wstring monitor;
     double x = .5, y = 1.;
     int wallpaperMode = 0; // 0 automatic, 1 power saving, 2 static
@@ -19,6 +20,13 @@ struct Config {
     int iconScale = 0; // Percent from 70 to 140, or 0 to follow the size preset.
     int theme = 0; // 0 follow system, 1 light, 2 dark
     int accent = 0; // Blue, purple, pink, red, orange, yellow, green, graphite.
+    int customGlass = -1; // Only non-anchor positions need a v4 field.
+    int glassPercent() const {return customGlass<0?luma::glassAnchor(material):customGlass;}
+    void setGlassPercent(int percent) {
+        percent=std::clamp(percent,0,100);
+        material=luma::nearestGlassPreset(percent);
+        customGlass=percent==luma::glassAnchor(material)?-1:percent;
+    }
 };
 
 // A successful commit retains the last readable revision. Loading never

@@ -18,3 +18,8 @@ widgets.bak
 *.bak.tmp
 *.user
 *.pdb
+corrections.dat
+corrections.dat.*.tmp
+/lyrics/
+*.lrc
+*.yrc

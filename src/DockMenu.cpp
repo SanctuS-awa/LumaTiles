@@ -8,7 +8,9 @@ void App::trayIcon(){
     tray.hWnd=window;tray.uID=1;
     tray.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP|NIF_SHOWTIP;
     tray.uCallbackMessage=trayEvent;
-    tray.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(101));
+    HICON trayImage{};
+    if(FAILED(LoadIconMetric(instance,MAKEINTRESOURCEW(101),LIM_SMALL,&trayImage)))trayImage=nullptr;
+    tray.hIcon=trayImage?trayImage:LoadIconW(instance,MAKEINTRESOURCEW(101));
     wcscpy_s(tray.szTip,L"LumaTiles · 单击打开设置，右键查看快捷操作");
     tray.uVersion=0;
     if(Shell_NotifyIconW(NIM_ADD,&tray)||Shell_NotifyIconW(NIM_MODIFY,&tray)){
@@ -16,6 +18,9 @@ void App::trayIcon(){
         tray.uVersion=NOTIFYICON_VERSION_4;
         trayV4=Shell_NotifyIconW(NIM_SETVERSION,&tray)!=FALSE;
     }else SetTimer(window,retryTray,5000,nullptr);
+    // The shell copies NIF_ICON. Only LoadIconMetric returns an owned handle.
+    tray.hIcon=nullptr;
+    if(trayImage)DestroyIcon(trayImage);
 }
 void App::notify(const wchar_t* message){
     auto info=tray;
@@ -187,6 +192,7 @@ void App::menu(POINT p,int index,bool fromTray){
     if(keys)keyboard(false);
     syncEdge();
     if(cmd==6 && !blocked() && !config.hidden){keyReturn=before;reveal();keyboard(true);return;}
+    if(cmd==widgets::OpenMaterial){showSettings();panel.focusMaterial();return;}
     if(cmd==100){showSettings();return;}
     if(before && before!=owner && GetForegroundWindow()==owner)SetForegroundWindow(before);
     if(cmd==7){closing=true;return;}

@@ -30,12 +30,17 @@ void App::resetGraphics(luma::Renderer& renderer){
         c.dirty=true;
     }
 }
-void App::refreshAll(bool reload){
+void App::refreshAll(bool reload,int resizing){
     if(reload){backgrounds.clear();preferences();}
+    for(auto& c:cards)if(c.held)c.closeGesture(false);
+    // Resolve fixed anchors first, then the changed anchor and finally all
+    // automatic cells. Occupancy must come from this pass, not stale HWNDs.
+    for(auto& c:cards)if(state.slots[c.id].placed&&c.id!=resizing)c.place();
+    if(resizing>=0&&state.slots[resizing].placed)cards[resizing].place(true);
+    for(auto& c:cards)if(!state.slots[c.id].placed)c.place();
     for(auto& c:cards){
-        if(c.held)c.closeGesture(false);
-        c.place();
         if(!state.slots[c.id].visible || locked || c.monitor==fullscreen){
+            if(c.edit)c.finishEntry(true,false);
             if(IsWindowVisible(c.hwnd))ShowWindow(c.hwnd,SW_HIDE);
         }else if(!IsWindowVisible(c.hwnd)||IsIconic(c.hwnd)){
             if(IsIconic(c.hwnd))ShowWindow(c.hwnd,SW_SHOWNOACTIVATE);
@@ -48,6 +53,7 @@ void App::refreshAll(bool reload){
     });
     clock();
     weather.sync(*this);
+    music.sync(*this);
 }
 void App::setZoom(int percent){
     percent=std::clamp(percent,minZoom,maxZoom);
@@ -55,6 +61,16 @@ void App::setZoom(int percent){
     // One commit for the group. Keep normalized positions and visibility intact.
     state.zoom=percent;
     refreshAll(false);
+    save();
+}
+void App::setWide(Kind kind,bool wideCard){
+    if(kind!=Kind::Calendar&&kind!=Kind::Tasks&&kind!=Kind::Weather)return;
+    if(!awake||modal||locked||state.isWide(kind)==wideCard)return;
+    const int index=int(kind);
+    state.doubleWidth[index]=wideCard;
+    cards[index].view.hovered=None;
+    cards[index].over=false;
+    refreshAll(false,index);
     save();
 }
 void App::restoreDesktop(){
@@ -134,13 +150,16 @@ void App::mount(HWND host,const fs::path& directory,luma::Renderer& renderer,boo
         if(!CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,
             windowClass,names[i],WS_POPUP,0,0,100,100,nullptr,nullptr,wc.hInstance,&c))
             throw std::runtime_error("Card creation failed");
-        c.shape={float(i>=2?wide:side),float(side),27,true};
     }
     resetGraphics(renderer);
     awake=true;
     listener=root();
     events=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,foreground,0,0,WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS);
     weather.start(*this);
+    if(music.enableOnline&&!state.musicOnline&&!music.synthetic&&!preview){
+        state.musicOnline=true;
+        save();
+    }
     refreshAll(true);
     if(test)SetTimer(root(),settle,1700,nullptr);
 }
@@ -162,10 +181,12 @@ DWORD App::collect(HANDLE* ready,Card** pending){
 }
 void App::stop(){
     if(awake)report(L"widgets-end.txt");
+    music.stop(*this);
     awake=false;listener=nullptr;
     if(events){UnhookWinEvent(events);events=nullptr;}
     backgrounds.clear();
     for(auto& c:cards){
+        if(c.edit)c.finishEntry(false,false);
         c.gpu.reset();
         if(c.hwnd){DestroyWindow(c.hwnd);c.hwnd=nullptr;}
     }

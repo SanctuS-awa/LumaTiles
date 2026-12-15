@@ -1,4 +1,5 @@
 #include "DockShell.h"
+#include "Presentation.h"
 #include <shlobj.h>
 #include <wrl/client.h>
 #include <array>
@@ -121,7 +122,7 @@ int run() {
     Config b = a, out;
     std::swap(b.paths[0], b.paths[1]);
     b.x = .5;
-    CHECK(!load(dir, out));
+    CHECK(!load(dir, out) && out.material == 2 && out.glassPercent() == 100);
     CHECK(save(dir, a));
     fs::resize_file(dir / L"settings.dat", 0);
     CHECK(load(dir, out) && out.paths == a.paths);
@@ -148,7 +149,7 @@ int run() {
     CHECK(load(dir, out) && out.paths == a.paths);
     fs::resize_file(dir / L"settings.bak", 0);
     CHECK(!load(dir, out) && out.paths == a.paths);
-    CHECK(save(dir, {}) && load(dir, out) && out.paths.empty());
+    CHECK(save(dir, {}) && load(dir, out) && out.paths.empty() && out.glassPercent() == 100);
     std::cout << "EXE, shortcut, invalid targets, persistence, ordering and recovery passed\n";
 
     // A default 0.2.4 settings.dat, including the original FNV-1a checksum.
@@ -160,7 +161,9 @@ int run() {
         return input.read(reinterpret_cast<char*>(bytes.data()), sizeof bytes) &&
                input.peek() == EOF && bytes == expected;
     };
-    CHECK(matches(legacy));
+    Config balanced;
+    balanced.material = 0;
+    CHECK(save(dir, balanced) && matches(legacy) && load(dir, out) && out.glassPercent() == 50);
     for (int mode : {1, 2}) {
         b.wallpaperMode = mode;
         CHECK(save(dir, b) && load(dir, out) && out.wallpaperMode == mode && out.paths == b.paths);
@@ -177,13 +180,14 @@ int run() {
         CHECK(file.write(reinterpret_cast<const char*>(invalidMode), sizeof invalidMode));
     }
     CHECK(load(dir, out) && out.wallpaperMode == 1 && out.paths == b.paths);
-    CHECK(save(dir, {}) && matches(legacy) && load(dir, out) && out.wallpaperMode == 0);
+    CHECK(save(dir, balanced) && matches(legacy) && load(dir, out) && out.wallpaperMode == 0);
     std::cout << "Wallpaper modes, legacy compatibility and invalid mode recovery passed\n";
 
     // Each new setting alone requires v3. All old fields must survive the upgrade.
     auto roundTrip = [&](const Config& c) {
         return save(dir, c) && load(dir, out) && out.paths == c.paths && out.size == c.size &&
-            out.material == c.material && out.monitor == c.monitor && out.x == c.x && out.y == c.y &&
+            out.material == c.material && out.glassPercent() == c.glassPercent() &&
+            out.monitor == c.monitor && out.x == c.x && out.y == c.y &&
             out.wallpaperMode == c.wallpaperMode && out.hidden == c.hidden &&
             out.iconScale == c.iconScale && out.theme == c.theme && out.accent == c.accent;
     };
@@ -234,7 +238,7 @@ int run() {
         0x0244444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 2, 0x7bcf5668};
     constexpr std::array<DWORD, 15> v3{
         0x0344444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 1, 7, 0xfe073a7b};
-    Config fixture;
+    Config fixture = balanced;
     fixture.wallpaperMode = 2;
     CHECK(roundTrip(fixture) && matches(v2));
     CHECK(roundTrip(custom));
@@ -253,7 +257,8 @@ int run() {
         {0x0344444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 141, 1, 7, 0x60a2d483},
         {0x0344444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 3, 7, 0x7818fc79},
         {0x0344444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 1, 8, 0xccd18104},
-        {0x0444444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 1, 7, 0x8cf0aa8e}
+        {0x0444444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 1, 7, 0x8cf0aa8e},
+        {0x0544444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 1, 7, 0x5cf10269}
     };
     for (const auto& bytes : malformed) {
         std::ofstream file(dir / L"settings.dat", std::ios::binary);
@@ -262,8 +267,60 @@ int run() {
         CHECK(load(dir, out) && out.paths == custom.paths && out.wallpaperMode == 1 &&
               out.hidden && out.iconScale == 87 && out.theme == 2 && out.accent == 6);
     }
-    CHECK(roundTrip({}) && matches(legacy));
+    CHECK(roundTrip(balanced) && matches(legacy));
     std::cout << "v1/v2/v3 compatibility, hidden flag, icon percentage, theme, accent and recovery passed\n";
+
+    // Preserve all three original presets, including the separate laboratory
+    // default. Intermediate values must reach the actual shader constants.
+    luma::Settings style;
+    CHECK(style.preset == 0 && style.glassPercent() == 50);
+    for (int preset : {0, 1, 2}) {
+        auto c = custom;
+        c.material = preset;
+        const int expected = preset == 0 ? 50 : preset == 1 ? 0 : 100;
+        style.applyPreset(preset);
+        CHECK(roundTrip(c) && out.glassPercent() == expected && style.preset == preset &&
+              style.glassPercent() == expected && style.mat.adaptive == (preset == 1 ? 0.f : 1.f) &&
+              style.mat.roughness == (preset == 1 ? .012f : preset == 2 ? .065f : .018f) &&
+              style.mat.sag == (preset == 2 ? .16f : .145f) &&
+              style.mat.thickness == (preset == 2 ? .55f : .43f));
+    }
+    luma::Pose pose;
+    luma::Frame prev{};
+    auto c = custom;
+    for (int percent = 0; percent <= 100; ++percent) {
+        c.setGlassPercent(percent);
+        CHECK(roundTrip(c) && out.glassPercent() == percent);
+        style.applyGlassPercent(out.glassPercent());
+        CHECK(style.glassPercent() == percent && style.preset == c.material);
+        auto f = pose.snapshot(style, 512, 96, {0, 0, 512, 96}, true, false);
+        CHECK(f.roughness > prev.roughness && f.sag >= prev.sag && f.thickness >= prev.thickness);
+        CHECK(f.adaptive == std::min(1.f, percent / 50.f));
+        if (percent > 0) {
+            CHECK(f.roughness - prev.roughness < .001f && f.sag - prev.sag < .00031f &&
+                  f.thickness - prev.thickness < .00241f);
+        }
+        prev = f;
+    }
+    c.setGlassPercent(-1);
+    CHECK(c.glassPercent() == 0 && c.material == 1);
+    c.setGlassPercent(101);
+    CHECK(c.glassPercent() == 100 && c.material == 2);
+    constexpr std::array<DWORD, 16> v4{
+        0x0444444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 1, 7, 37, 0x5b5f6a5b};
+    fixture.setGlassPercent(37);
+    CHECK(roundTrip(fixture) && matches(v4));
+    CHECK(roundTrip(custom));
+    constexpr std::array<DWORD, 16> invalidGlass{
+        0x0444444c, 1, 0, 0, 0x3fe00000, 0, 0x3ff00000, 0, 0, 0, 1, 117, 1, 7, 101, 0x666f2e9b};
+    {
+        std::ofstream file(dir / L"settings.dat", std::ios::binary);
+        CHECK(file.write(reinterpret_cast<const char*>(invalidGlass.data()), sizeof invalidGlass));
+    }
+    CHECK(load(dir, out) && out.glassPercent() == 37 && out.accent == 7);
+    fixture.setGlassPercent(50);
+    CHECK(roundTrip(fixture) && matches(v3));
+    std::cout << "Glass preset migration, all 101 positions, continuous response and v4 recovery passed\n";
 
     const std::wstring store = L"shell:AppsFolder\\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
     PIDLIST_ABSOLUTE id = nullptr;

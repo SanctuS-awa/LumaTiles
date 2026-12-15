@@ -6,7 +6,8 @@
 
 namespace dock {
 namespace {
-constexpr size_t capacity=5;
+constexpr size_t capacity=1 + widgets::cardCount;
+static_assert(capacity <= sizeof(unsigned) * 8);
 
 struct Scan {
     std::span<const HWND> targets;
@@ -33,7 +34,7 @@ bool contains(RECT outer,RECT inner){
            outer.right>=inner.right && outer.bottom>=inner.bottom;
 }
 
-bool ordinaryFrame(HWND window,RECT raw,RECT& frame,int& corner){
+bool ordinaryFrame(HWND window,RECT raw,RECT& frame,int& corner,bool& shaped){
     SetLastError(ERROR_SUCCESS);
     auto ex=GetWindowLongPtrW(window,GWL_EXSTYLE);
     if((!ex && GetLastError()!=ERROR_SUCCESS) ||
@@ -60,6 +61,11 @@ bool ordinaryFrame(HWND window,RECT raw,RECT& frame,int& corner){
     if(kind==SIMPLEREGION){
         OffsetRect(&region,raw.left,raw.top);
         if(!IntersectRect(&frame,&frame,&region))return false;
+    }else if(kind==COMPLEXREGION && !wcscmp(name,L"LumaTiles.Settings")){
+        DWORD pid{};
+        GetWindowThreadProcessId(window,&pid);
+        if(pid!=GetCurrentProcessId())return false;
+        shaped=true;
     }else if(kind!=ERROR || GetLastError()!=ERROR_SUCCESS)return false;
 
     // DWM can cut corners out of an otherwise rectangular framed window.
@@ -87,11 +93,30 @@ BOOL CALLBACK inspect(HWND w,LPARAM data){
 
     RECT frame{};
     int radius=0;
-    if(!ordinaryFrame(w,raw,frame,radius))return TRUE;
+    bool shaped=false;
+    if(!ordinaryFrame(w,raw,frame,radius,shaped))return TRUE;
+    // A rounded settings window is opaque only inside its actual region.
+    // Never extend this shortcut to arbitrary shaped third-party windows.
+    HRGN region=nullptr;
+    if(shaped){
+        region=CreateRectRgn(0,0,0,0);
+        if(!region)return TRUE;
+        if(GetWindowRgn(w,region)!=COMPLEXREGION||OffsetRgn(region,raw.left,raw.top)==ERROR){
+            DeleteObject(region);
+            return TRUE;
+        }
+    }
     for(size_t i=0;i<scan.targets.size();++i){
         const unsigned bit=1u<<i;
         const RECT g=scan.glass[i];
         if(!(candidates&bit) || !contains(frame,g))continue;
+        if(region){
+            HRGN exposed=CreateRectRgnIndirect(&g);
+            if(!exposed)continue;
+            const int result=CombineRgn(exposed,exposed,region,RGN_DIFF);
+            DeleteObject(exposed);
+            if(result!=NULLREGION)continue;
+        }
         const bool nearX=g.left<frame.left+radius || g.right>frame.right-radius;
         const bool nearY=g.top<frame.top+radius || g.bottom>frame.bottom-radius;
         if(nearX && nearY)continue;
@@ -100,6 +125,7 @@ BOOL CALLBACK inspect(HWND w,LPARAM data){
         scan.visible&=~bit;
         scan.pending&=~bit;
     }
+    if(region)DeleteObject(region);
     return scan.pending!=0;
 }
 }

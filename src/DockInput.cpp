@@ -220,6 +220,7 @@ LRESULT App::handle(UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WallpaperFeed::ready:acceptFrame();return 0;
     case WM_COMMAND:
+        if(!lp && wp==widgets::OpenMaterial){showSettings();panel.focusMaterial();return 0;}
         if(!lp && wp==100){showSettings();return 0;}
         if(!modal && !gesture && !blocked()){
             if(wp==8)refreshWallpaper(true);

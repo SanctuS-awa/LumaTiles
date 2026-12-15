@@ -1,6 +1,10 @@
 #include "Dock.h"
+#include "Surface.h"
+#include "widgets/TaskTint.h"
 #include <windowsx.h>
 #include <algorithm>
+#include <chrono>
+#include <cwctype>
 #include <stdexcept>
 
 namespace dock {
@@ -41,6 +45,14 @@ bool SettingsWindow::show(){
     return true;
 }
 
+#include "SettingsDates.inl"
+
+void SettingsWindow::focusMaterial(){
+    if(!ready)return;
+    navigate(Look,false);
+    SetFocus(child(Material));
+}
+
 void SettingsWindow::close(){
     if(hwnd)DestroyWindow(hwnd);
 }
@@ -50,8 +62,10 @@ void SettingsWindow::create(){
     Page scope=All;
     auto button=[&](int id,const wchar_t* text,int x,int y,int w,int h,Style kind=Button){
         const bool state=kind==Segment||kind==Switch||kind==Nav||kind==Scheme||kind==Swatch;
-        HWND b=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_TABSTOP|
-            (state?BS_CHECKBOX:BS_PUSHBUTTON),0,0,1,1,hwnd,HMENU(INT_PTR(id)),app.instance,nullptr);
+        const bool boundary=id==widgets::TaskTint||id==widgets::AddItem;
+        HWND b=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_TABSTOP|(boundary?WS_GROUP:0)|
+            (kind==Tint?BS_RADIOBUTTON:state?BS_CHECKBOX:BS_PUSHBUTTON),
+            0,0,1,1,hwnd,HMENU(INT_PTR(id)),app.instance,nullptr);
         if(!b || !SetWindowSubclass(b,controlProc,UINT_PTR(kind),DWORD_PTR(this)))
             throw std::runtime_error("settings button");
         controls.push_back({b,kind,scope,x,y,w,h});
@@ -94,7 +108,7 @@ void SettingsWindow::create(){
     constexpr PCWSTR shades[]={L"蓝色",L"紫色",L"粉色",L"红色",L"橙色",L"黄色",L"绿色",L"石墨色"};
     for(int i=0;i<8;++i)button(Accent+i,shades[i],536+32*i,190,32,32,Swatch);
     button(ClockPreview,L"按住预览玻璃材质",264,287,208,100,Preview);
-    group(Material,504,327,280,{L"均衡",L"清透",L"厚晶"});
+    slider(Material,L"统一材质",498,321,299,0,100);
     group(WallpaperMode,566,459,224,{L"自动",L"节能",L"静态"});
     button(Wallpaper,L"刷新壁纸",694,518,96,27);
 
@@ -119,25 +133,57 @@ void SettingsWindow::create(){
     button(Unpin,L"移除",732,533,76,28,Danger);
 
     scope=Widgets;
+    group(WidgetTab,514,20,294,{L"常规",L"组件尺寸",L"特殊日期"});
     button(widgets::Show,L"临时显示",619,73,91,27);
     button(widgets::ToggleAll,L"全部隐藏",717,73,91,27);
     for(int i=0;i<widgets::cardCount;++i){
-        button(widgets::showCommand(i),widgets::labels[i],748,119+i*50,46,32,Switch);
+        const int y=127+i*44;
+        button(widgets::showCommand(i),widgets::labels[i],748,y-16,46,32,Switch);
         switch(i){
-        case 0:group(Analog,583,121,144,{L"表盘",L"数字"});break;
-        case 1:button(ThisMonth,L"回到本月",635,172,92,26);break;
-        case 2:button(widgets::AddItem,L"添加事项…",628,222,99,26);break;
+        case 0:group(Analog,583,y-14,144,{L"表盘",L"数字"});break;
+        case 1:button(ThisMonth,L"回到本月",635,y-13,92,26);break;
+        case 2:
+            for(int j=0;j<widgets::taskTintCount;++j){
+                const auto name=std::wstring(L"提醒事项勾选色，")+widgets::taskColors[j].name;
+                button(widgets::TaskTint+j,name.c_str(),j?487+(j-1)*26:424,y-15,j?26:62,30,Tint);
+            }
+            button(widgets::AddItem,L"添加事项",628,y-13,99,26);break;
         case 3:
-            button(widgets::ChooseCity,L"选择城市…",628,272,99,26);
-            button(widgets::UpdateWeather,L"刷新",602,272,58,26);
-            button(widgets::ClearCity,L"清除",668,272,59,26,Danger);
+            button(widgets::ChooseCity,L"选择城市…",628,y-13,99,26);
+            button(widgets::UpdateWeather,L"刷新",602,y-13,58,26);
+            button(widgets::ClearCity,L"清除",668,y-13,59,26,Danger);
             button(widgets::WeatherInfo,L"天气数据由 Open-Meteo 提供 ↗",242,548,217,25,Link);break;
+        case 4:
+            button(widgets::MusicOnline,L"在线匹配歌词",558,y-16,46,32,Switch);
+            button(widgets::MusicOptions,L"歌词选项…",628,y-13,99,26);break;
         }
     }
-    slider(widgets::Size,L"小组件大小",466,386,322,widgets::minZoom,widgets::maxZoom);
-    group(widgets::Ink,566,441,224,{L"自动",L"深色",L"浅色"});
-    button(widgets::Lock,L"锁定位置",748,490,46,32,Switch);
-    button(widgets::Reset,L"恢复默认布局",692,341,116,27);
+    slider(widgets::Size,L"小组件大小",466,400,322,widgets::minZoom,widgets::maxZoom);
+    group(widgets::Ink,566,451,224,{L"自动",L"深色",L"浅色"});
+    button(widgets::Lock,L"锁定位置",748,496,46,32,Switch);
+    button(widgets::Reset,L"恢复默认布局",692,357,116,27);
+    for(int i=0;i<3;++i)
+        group(WidthChoice+i*2,558,206+i*76,226,{L"1 × 1",L"1 × 2"});
+    button(DatePrevious,L"上一月",399,118,30,28);
+    button(DateToday,L"今天",431,118,46,28);
+    button(DateNext,L"下一月",479,118,30,28);
+    button(DateGrid,L"选择日期",265,155,238,198,Calendar);
+    dateTitle=CreateWindowExW(0,L"EDIT",nullptr,WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,
+        0,0,1,1,hwnd,HMENU(DateTitle),app.instance,nullptr);
+    if(!dateTitle||!SetWindowSubclass(dateTitle,controlProc,DateTitle,DWORD_PTR(this)))
+        throw std::runtime_error("event title");
+    SendMessageW(dateTitle,EM_SETLIMITTEXT,widgets::maxDateTitle,0);
+    SendMessageW(dateTitle,EM_SETCUEBANNER,TRUE,LPARAM(L"输入特殊日期名称"));
+    button(DateCancel,L"取消",309,470,76,32);
+    button(DateSave,L"添加日期",390,470,114,32,Primary);
+    dateList=CreateWindowExW(0,L"LISTBOX",L"特殊日期",WS_CHILD|WS_VSCROLL|WS_TABSTOP|
+        LBS_NOINTEGRALHEIGHT|LBS_NOTIFY|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS,0,0,1,1,
+        hwnd,HMENU(DateList),app.instance,nullptr);
+    if(!dateList||!SetWindowSubclass(dateList,controlProc,DateList,DWORD_PTR(this)))
+        throw std::runtime_error("event list");
+    button(DateRemove,L"删除",608,470,89,32,Danger);
+    button(DateEdit,L"编辑",702,470,89,32);
+    resetDateEditor();
     scope=All;
     button(Quit,L"退出 LumaTiles",navX,524,navW,40,Link);
 
@@ -155,6 +201,38 @@ void SettingsWindow::create(){
     if(!drop)DragAcceptFiles(hwnd,TRUE);
 }
 
+void SettingsWindow::applyContour(){
+    // The custom title bar occupies the entire client area. Clip the HWND
+    // itself so its child windows and the system hit test share one contour.
+    RECT bounds{};
+    GetClientRect(hwnd,&bounds);
+    const int w=bounds.right,h=bounds.bottom,r=px(windowRadius);
+    if(w<=0||h<=0)return;
+    const luma::Shape shape{float(w),float(h),float(r),true};
+    HRGN region=CreateRectRgn(0,0,w,h);
+    if(!region)return;
+    HRGN band=CreateRectRgn(0,0,0,0);
+    bool ok=band!=nullptr;
+    // Only scan the upper-left corner. Each row removes two symmetric
+    // intervals at both ends of the window. This runs only during layout.
+    int inset=std::min(2*r,w/2);
+    for(int y=0;ok&&inset&&y<h/2;++y){
+        while(inset&&luma::inside(shape,inset-.5f,y+.5f))--inset;
+        if(!inset)break;
+        for(int row:{y,h-1-y})for(int col:{0,w-inset}){
+            if(!SetRectRgn(band,col,row,col+inset,row+1)||
+               CombineRgn(region,region,band,RGN_DIFF)==ERROR)ok=false;
+        }
+    }
+    if(band)DeleteObject(band);
+    if(!ok){
+        DeleteObject(region);
+        region=CreateRoundRectRgn(0,0,w+1,h+1,2*r,2*r);
+    }
+    // On success Windows owns the region, including on later replacements.
+    if(region&&!SetWindowRgn(hwnd,region,FALSE))DeleteObject(region);
+}
+
 void SettingsWindow::arrange(const RECT* suggested){
     MONITORINFO info{sizeof(info)};
     GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&info);
@@ -168,6 +246,7 @@ void SettingsWindow::arrange(const RECT* suggested){
     const LONG y=suggested?suggested->top:(r.top+r.bottom-h)/2;
     SetWindowPos(hwnd,nullptr,std::clamp(x,r.left,std::max(r.left,r.right-w)),
         std::clamp(y,r.top,std::max(r.top,r.bottom-h)),w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+    applyContour();
     appearance();
     for(const auto& c:controls){
         auto box=rect(c.x,c.y,c.w,c.h);
@@ -176,16 +255,21 @@ void SettingsWindow::arrange(const RECT* suggested){
     SendMessageW(list,LB_SETITEMHEIGHT,0,px(44));
     MoveWindow(list,px(256),px(121),px(800)-px(256),9*px(44),FALSE);
     MoveWindow(search,px(49),px(60),px(134),px(19),TRUE);
+    MoveWindow(dateTitle,px(275),px(411),px(217),px(20),TRUE);
+    SendMessageW(dateList,LB_SETITEMHEIGHT,0,px(48));
+    MoveWindow(dateList,px(543),px(117),px(256),7*px(48),FALSE);
     if(ready)showControls();
     RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
 }
 
 int SettingsWindow::scaleOf(int id)const{
     if(slide.hwnd==child(id))return int(SendMessageW(slide.hwnd,TBM_GETPOS,0,0));
+    if(id==Material)return app.config.glassPercent();
     return id==DockSize?iconPercent(app.config.size,app.config.iconScale):app.desk.state.zoom;
 }
 void SettingsWindow::setScale(int id,int value){
     if(app.gesture||app.modal||app.desk.modal||value==scaleOf(id)){sync();return;}
+    if(id==Material){app.setGlassPercent(value,true);return;}
     if(id==DockSize){
         auto& cfg=app.config;
         cfg.iconScale=std::clamp(value,70,140);
@@ -204,8 +288,15 @@ void SettingsWindow::slideTo(int x){
     if(value!=int(SendMessageW(w,TBM_GETPOS,0,0))){
         SendMessageW(w,TBM_SETPOS,FALSE,value);
         InvalidateRect(w,nullptr,FALSE);
+        if(GetDlgCtrlID(w)==Material){
+            app.setGlassPercent(value,false);
+            InvalidateRect(child(ClockPreview),nullptr,FALSE);
+            auto percent=rect(650,286,144,32);
+            InvalidateRect(hwnd,&percent,FALSE);
+            return;
+        }
         if(GetDlgCtrlID(w)==DockSize)InvalidateRect(child(DockPreview),nullptr,FALSE);
-        auto percentage=rect(374,page==Dock?405:385,88,40);
+        auto percentage=rect(374,page==Dock?405:399,88,40);
         InvalidateRect(hwnd,&percentage,FALSE);
     }
 }
@@ -216,16 +307,19 @@ void SettingsWindow::finishSlide(bool save){
     slide={};
     if(GetCapture()==w)ReleaseCapture();
     if(save&&value!=initial)setScale(GetDlgCtrlID(w),value);
-    else sync();
+    else{
+        if(GetDlgCtrlID(w)==Material)app.setGlassPercent(app.config.glassPercent(),false);
+        sync();
+    }
 }
 void SettingsWindow::searchChanged(){
     wchar_t query[50]{};
     GetWindowTextW(search,query,50);
     constexpr PCWSTR keywords[]={
-        L"外观 深色 浅色 自动 主题 强调色 色彩 玻璃材质 均衡 清透 厚晶 动态壁纸 节能 静态 刷新 wallpaper theme",
+        L"外观 深色 浅色 自动 主题 强调色 色彩 统一材质 玻璃材质 均衡 清透 厚晶 动态壁纸 节能 静态 刷新 wallpaper theme",
         L"程序坞 dock 图标 大小 尺寸 位置 底部 隐藏 显示 隐藏程序坞 停靠 缩放",
         L"固定应用 启动 添加 移除 排序 快捷方式 app",
-        L"桌面小组件 时钟 日历 提醒事项 天气 城市 字体 颜色 大小 锁定 布局 widget"};
+        L"桌面小组件 时钟 日历 提醒事项 待办 勾选色 勾选颜色 粒子 天气 城市 网易云音乐 播放 暂停 在线歌词 同步 封面 字体 颜色 大小 锁定 布局 组件尺寸 1×1 1×2 方形 横向 特殊日期 事件 纪念日 生日 widget music lyrics"};
     matches=0;
     for(int i=0;i<All;++i)if(!*query||FindStringOrdinal(FIND_FROMSTART,keywords[i],-1,query,-1,TRUE)>=0)
         matches|=1<<i;
@@ -233,7 +327,19 @@ void SettingsWindow::searchChanged(){
     RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
 }
 void SettingsWindow::navigate(Page next,bool focus,bool record){
-    if(GetWindowTextLengthW(search))SetWindowTextW(search,L"");
+    if(GetWindowTextLengthW(search)){
+        if(next==Widgets){
+            wchar_t query[50]{};
+            GetWindowTextW(search,query,50);
+            auto match=[&](PCWSTR terms){
+                return FindStringOrdinal(FIND_FROMSTART,terms,-1,query,-1,TRUE)>=0;
+            };
+            widgetPane=match(L"特殊日期 事件 纪念日 生日")?Dates:
+                match(L"组件尺寸 1×1 1×2 横向 方形")?Sizes:General;
+        }
+        SetWindowTextW(search,L"");
+        sync();
+    }
     if(record&&(history.empty()||history[historyPos]!=next)){
         history.resize(historyPos+1);
         if(history.size()>=48)history.erase(history.begin());
@@ -242,6 +348,7 @@ void SettingsWindow::navigate(Page next,bool focus,bool record){
     EnableWindow(child(Back),historyPos>0);
     EnableWindow(child(Forward),historyPos+1<int(history.size()));
     if(page!=next){
+        if(confirmDelete){confirmDelete=false;updateDateActions();}
         if(toggle.hwnd)SendMessageW(toggle.hwnd,WM_CANCELMODE,0,0);
         finishSlide(false);
         finishPlacement(false);
@@ -281,12 +388,19 @@ void SettingsWindow::showControls(){
         }
         const bool needsCity=id==widgets::ClearCity||id==widgets::UpdateWeather;
         const bool needsPins=id==Up||id==Down||id==Unpin;
+        const auto pane=id>=DateGrid?Dates:id>=WidthChoice?Sizes:General;
+        const bool forPane=c.page!=Widgets||(id>=WidgetTab&&id<WidgetTab+3)||pane==widgetPane;
+        const bool dateAction=(id!=DateCancel||editingDate>=0)&&
+            ((id!=DateEdit&&id!=DateRemove)||!app.desk.state.dates.empty());
         const bool visible=(c.page==All||c.page==page)&&(!needsCity||city)&&(!needsPins||app.count())&&
-            (id!=Reveal||!app.config.hidden);
+            (id!=Reveal||!app.config.hidden)&&forPane&&dateAction;
         if(visible!=bool(GetWindowLongPtrW(c.hwnd,GWL_STYLE)&WS_VISIBLE))
             ShowWindow(c.hwnd,visible?SW_SHOWNA:SW_HIDE);
     }
     ShowWindow(list,page==Apps?SW_SHOWNA:SW_HIDE);
+    const bool dates=page==Widgets&&widgetPane==Dates;
+    ShowWindow(dateTitle,dates?SW_SHOWNA:SW_HIDE);
+    ShowWindow(dateList,dates&&!app.desk.state.dates.empty()?SW_SHOWNA:SW_HIDE);
 }
 
 void SettingsWindow::positionPreview(POINT p){
@@ -371,7 +485,7 @@ void SettingsWindow::tick(){
         for(int i=0;i<All;++i)InvalidateRect(child(Navigation+i),nullptr,FALSE);
         // The lens shadow also reaches the margins owned by the parent.
         if(indicator.x==dest&&!indicator.v&&navForce.x==(held>=0?1.f:0.f)&&!navForce.v){
-            auto margins=rect(9,navY-22,215,navH*All+44);
+            auto margins=rect(railInset,navY-22,215,navH*All+44);
             InvalidateRect(hwnd,&margins,FALSE);
         }
     }
@@ -473,12 +587,17 @@ void SettingsWindow::sync(){
         if(id==Up||id==Down||id==Unpin)continue;
         if(c.page==Widgets){
             enabled=app.desk.awake;
+            if(id>=WidgetTab&&id<WidgetTab+3)checked=id==WidgetTab+int(widgetPane);
+            if(id>=WidthChoice&&id<WidthChoice+6)
+                checked=s.isWide(widgets::Kind(1+(id-WidthChoice)/2))==bool((id-WidthChoice)%2);
             if(id==widgets::ClearCity)enabled&=!s.city.empty();
             if(id==widgets::ChooseCity)enabled&=s.slots[3].visible;
             if(id==widgets::UpdateWeather)enabled&=!s.city.empty()&&!weather.loading&&s.slots[3].visible;
             if(id==widgets::Show)enabled&=any;
+            if(id==widgets::MusicOptions)enabled&=s.slots[int(widgets::Kind::Music)].visible;
+            if(id==widgets::MusicOnline)checked=s.musicOnline;
+            if(c.style==Style::Tint)checked=s.taskTint==id-widgets::TaskTint;
         }
-        if(id>=Material&&id<Material+3)checked=id-Material==cfg.material;
         if(id>=WallpaperMode&&id<WallpaperMode+3)checked=id-WallpaperMode==cfg.wallpaperMode;
         if(id==Bottom)checked=cfg.x==.5&&cfg.y==1;
         if(id==Top)checked=cfg.x==.5&&cfg.y==0;
@@ -488,11 +607,13 @@ void SettingsWindow::sync(){
         if(id==widgets::Lock)checked=s.locked;
         if(id>=widgets::Ink&&id<widgets::Ink+3)checked=id-widgets::Ink==s.inkMode;
         for(int i=0;i<widgets::cardCount;++i)if(id==widgets::showCommand(i))checked=s.slots[i].visible;
-        if(c.style==Style::Segment||c.style==Style::Switch||c.style==Style::Scheme||c.style==Style::Swatch)
+        if(c.style==Style::Segment||c.style==Style::Switch||c.style==Style::Scheme||
+           c.style==Style::Swatch||c.style==Style::Tint)
             SendMessageW(c.hwnd,BM_SETCHECK,checked?BST_CHECKED:BST_UNCHECKED,0);
         EnableWindow(c.hwnd,enabled);
         InvalidateRect(c.hwnd,nullptr,FALSE);
     }
+    updateDateActions();
     updateThumbs();
     syncList();
     InvalidateRect(hwnd,nullptr,FALSE);
@@ -500,6 +621,19 @@ void SettingsWindow::sync(){
 
 void SettingsWindow::command(int id){
     if(!ready||app.gesture||app.modal||app.desk.modal)return;
+    if(id>=WidgetTab&&id<WidgetTab+3){
+        confirmDelete=false;
+        widgetPane=WidgetPane(id-WidgetTab);
+        hovered=nullptr;
+        sync();
+        RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        return;
+    }
+    if(id>=WidthChoice&&id<WidthChoice+6){
+        app.desk.setWide(widgets::Kind(1+(id-WidthChoice)/2),(id-WidthChoice)%2!=0);
+        sync();return;
+    }
+    if(id>=DateGrid&&id<=DateEdit){dateCommand(id);return;}
     if(id==ClearSearch){SetWindowTextW(search,L"");SetFocus(search);return;}
     if(id==Zoom){enlarged=!enlarged;arrange();return;}
     if(id==Back||id==Forward){
@@ -520,8 +654,7 @@ void SettingsWindow::command(int id){
     if(id==Pins){updateSelection();return;}
     if(!IsWindowEnabled(child(id)))return;
     using namespace widgets;
-    if(id>=Material && id<Material+3)app.selectMaterial(id-Material);
-    else if(id==HideDock)app.setHidden(!app.config.hidden);
+    if(id==HideDock)app.setHidden(!app.config.hidden);
     else if((id>=Theme&&id<Theme+3)||(id>=Accent&&id<Accent+8)){
         if(id>=Accent)app.config.accent=id-Accent;
         else app.config.theme=id-Theme;
@@ -545,6 +678,13 @@ void SettingsWindow::command(int id){
     else if(id==AddFile||id==AddShell)app.choose(id==AddShell,hwnd);
     else if(id==Up||id==Down||id==Unpin)editPins(id);
     else if(id==ThisMonth)app.desk.cards[1].activate(widgets::Today);
+    else if(id>=TaskTint && id<TaskTint+taskTintCount){
+        if(app.desk.state.taskTint==id-TaskTint)return;
+        app.desk.state.taskTint=id-TaskTint;
+        app.desk.cards[int(Kind::Tasks)].dirty=true;
+        app.desk.save();
+        return;
+    }
     else if(id==Analog||id==Digital){
         if(app.desk.state.digital!=(id==Digital))app.desk.settingsCommand(ToggleDisplay,hwnd);
     }else app.desk.settingsCommand(id,hwnd);
@@ -555,6 +695,26 @@ bool SettingsWindow::translate(MSG& msg){
     if(!ready||msg.message<WM_KEYFIRST||msg.message>WM_KEYLAST||
        (msg.hwnd!=hwnd&&!IsChild(hwnd,msg.hwnd)))return false;
     if(msg.message==WM_KEYDOWN){
+        if(page==Widgets&&widgetPane==Dates){
+            if(msg.wParam==VK_ESCAPE&&(confirmDelete||editingDate>=0||GetWindowTextLengthW(dateTitle))){
+                if(confirmDelete){confirmDelete=false;updateDateActions();}
+                else dateCommand(DateCancel);
+                return true;
+            }
+            if(msg.hwnd==dateTitle&&msg.wParam!=VK_TAB&&msg.wParam!=VK_ESCAPE){
+                if(msg.wParam==VK_RETURN){
+                    if(!(msg.lParam&(1LL<<30)))dateCommand(DateSave);
+                    return true;
+                }
+                return false;
+            }
+            if(msg.hwnd==dateList&&(msg.wParam==VK_RETURN||msg.wParam==VK_DELETE)){
+                if(!(msg.lParam&(1LL<<30)))dateCommand(msg.wParam==VK_RETURN?DateEdit:DateRemove);
+                return true;
+            }
+            if(msg.hwnd==child(DateGrid)&&msg.wParam!=VK_TAB&&msg.wParam!=VK_ESCAPE)
+                return false;
+        }
         if(msg.wParam==VK_ESCAPE){
             if(toggle.hwnd)SendMessageW(toggle.hwnd,WM_CANCELMODE,0,0);
             else if(slide.hwnd)finishSlide(false);
@@ -575,10 +735,17 @@ bool SettingsWindow::translate(MSG& msg){
             for(int i=0;i<All;++i)if(matches&(1<<i)){navigate(Page(i),true);break;}
             return true;
         }
-        if(id==DockSize||id==widgets::Size){
+        if(id==DockSize||id==widgets::Size||id==Material){
             if(msg.wParam!=VK_TAB)return false;
         }
         if(msg.wParam==VK_BACK&&id!=Search){command(Back);return true;}
+        if(id>=widgets::TaskTint && id<widgets::TaskTint+widgets::taskTintCount &&
+           (msg.wParam==VK_LEFT||msg.wParam==VK_RIGHT||msg.wParam==VK_UP||msg.wParam==VK_DOWN)){
+            const int delta=msg.wParam==VK_LEFT||msg.wParam==VK_UP?-1:1;
+            const int next=widgets::TaskTint+
+                (id-widgets::TaskTint+widgets::taskTintCount+delta)%widgets::taskTintCount;
+            SetFocus(child(next));command(next);return true;
+        }
         if(id>=Navigation && id<Navigation+int(All) && (msg.wParam==VK_UP||msg.wParam==VK_DOWN)){
             navigate(Page((id-Navigation+(msg.wParam==VK_UP?All-1:1))%All),true);return true;
         }
@@ -615,6 +782,9 @@ LRESULT SettingsWindow::handle(UINT msg,WPARAM wp,LPARAM lp){
     case WM_NCCALCSIZE:return 0;
     case WM_NCHITTEST:{
         POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};ScreenToClient(hwnd,&p);
+        RECT bounds{};GetClientRect(hwnd,&bounds);
+        if(!luma::inside({float(bounds.right),float(bounds.bottom),float(px(windowRadius)),true},
+                         p.x+.5f,p.y+.5f))return HTNOWHERE;
         if(ChildWindowFromPointEx(hwnd,p,CWP_SKIPINVISIBLE|CWP_SKIPTRANSPARENT)!=hwnd)return HTCLIENT;
         return p.y<px(51)?HTCAPTION:HTCLIENT;}
     case WM_NCLBUTTONDBLCLK:if(wp==HTCAPTION){command(Zoom);return 0;}break;
@@ -641,17 +811,18 @@ LRESULT SettingsWindow::handle(UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_DESTROY:
+        if(slide.hwnd==child(Material))app.setGlassPercent(app.config.glassPercent(),false);
         ready=false;
         drag={};clockDown=false;slide={};toggle={};
         history.clear();historyPos=-1;matches=15;
-        page=Look;lastTick=0;indicator={};force={};navForce={};
+        page=Look;widgetPane=General;lastTick=0;indicator={};force={};navForce={};
         if(drop)RevokeDragDrop(hwnd);
         drop=dropping=false;
         return 0;
     case WM_NCDESTROY:{
         auto current=hwnd;
         release();controls.clear();paths.clear();names.clear();
-        hwnd=list=hovered=search=nullptr;
+        hwnd=list=hovered=search=dateTitle=dateList=nullptr;
         return DefWindowProcW(current,msg,wp,lp);}
     case WM_SETTINGCHANGE:
         if(wp==SPI_SETDESKWALLPAPER)break;
@@ -667,14 +838,27 @@ LRESULT SettingsWindow::handle(UINT msg,WPARAM wp,LPARAM lp){
         if(ready)draw(dc);
         EndPaint(hwnd,&ps);return 0;}
     case WM_CTLCOLOREDIT:
+        if(HWND(lp)==dateTitle){
+            SetTextColor(HDC(wp),colors.ink);SetBkColor(HDC(wp),colors.card);return LRESULT(listBrush);
+        }
         SetTextColor(HDC(wp),colors.ink);SetBkColor(HDC(wp),searchFill);return LRESULT(editBrush);
     case WM_CTLCOLORLISTBOX:return LRESULT(listBrush);
     case WM_DRAWITEM:
         if(ready && wp==Pins)drawPin(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
+        if(ready && wp==DateList)drawDateRow(*reinterpret_cast<DRAWITEMSTRUCT*>(lp));
         return TRUE;
     case WM_MEASUREITEM:
         reinterpret_cast<MEASUREITEMSTRUCT*>(lp)->itemHeight=px(44);return TRUE;
     case WM_COMMAND:
+        if(LOWORD(wp)==DateTitle){
+            if(ready&&HIWORD(wp)==EN_CHANGE){confirmDelete=false;updateDateActions();}
+            return 0;
+        }
+        if(LOWORD(wp)==DateList){
+            if(ready&&HIWORD(wp)==LBN_DBLCLK)dateCommand(DateEdit);
+            if(ready&&HIWORD(wp)==LBN_SELCHANGE){confirmDelete=false;updateDateActions();}
+            return 0;
+        }
         if(LOWORD(wp)==Search){if(ready&&HIWORD(wp)==EN_CHANGE)searchChanged();return 0;}
         if((LOWORD(wp)==Pins&&HIWORD(wp)==LBN_SELCHANGE)||HIWORD(wp)==BN_CLICKED)
             command(LOWORD(wp));

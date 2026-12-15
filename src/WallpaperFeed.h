@@ -1,6 +1,7 @@
 #pragma once
 #include "Backdrop.h"
 #include "WallpaperDelta.h"
+#include "widgets/Widgets.h"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -15,7 +16,7 @@ public:
         HMONITOR monitor{};
         HWND source{};
         unsigned generation{};
-        std::array<RECT,5> areas{};
+        std::array<RECT,1+widgets::cardCount> areas{};
     };
     struct Result {
         Request request{};

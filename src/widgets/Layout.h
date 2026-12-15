@@ -9,6 +9,7 @@ struct Layout {
     RECT work{};
     float scale=1;
     int w=0,h=0,pad=0;
+    bool wideCalendar=false,clockBeside=false,paired=false;
     int width() const {return w+2*pad;}
     int height() const {return h+2*pad;}
     int xRange() const {return std::max(0,int(work.right-work.left)-w);}
@@ -21,8 +22,60 @@ struct Layout {
         if(slot.placed) return limit({work.left+px(float(slot.x*xRange())),work.top+px(float(slot.y*yRange()))});
         int offset=px((side+gap)*scale);
         int inset=px(24*scale);
-        const int row=index<2?0:index-1;
-        return limit({work.right-inset-px(wide*scale)+(index==1?offset:0),work.top+inset+row*offset});
+        // The calendar grows towards the left, keeping the right-hand grid
+        // edge and the remaining rows aligned. Stack on narrow displays.
+        int row=index<2?0:index-1,column=0;
+        if(wideCalendar){
+            if(clockBeside){
+                if(index==int(Kind::Clock))column=-1;
+            }else if(index==int(Kind::Clock))column=1;
+            else ++row;
+        }else if(index==int(Kind::Calendar))column=1;
+        if(paired){
+            if(index>=int(Kind::Weather))--row;
+            if(index==int(Kind::Weather))column=1;
+        }else if((index==int(Kind::Tasks)||index==int(Kind::Weather))&&w==h)column=1;
+        // Allow for independent rounding of the four row positions.
+        if(index==int(Kind::Music) && work.top+inset+row*offset+h>work.bottom-inset+2)
+            return limit({work.right-inset-2*w-px(gap*scale),work.top+inset+(clockBeside?offset:0)});
+        return limit({work.right-inset-px(wide*scale)+column*offset,work.top+inset+row*offset});
+    }
+    // Resolve collisions during auto-placement and explicit changes in size.
+    // Do not move a previously pinned sibling to make space for a larger card.
+    POINT available(POINT preferred,const std::array<RECT,cardCount>& occupied,RECT dock) const {
+        auto free=[&](POINT point,int spacing){
+            RECT body=rect(point),overlap{};
+            if(IntersectRect(&overlap,&body,&dock))return false;
+            InflateRect(&body,spacing,spacing);
+            for(const auto& r:occupied)if(IntersectRect(&overlap,&body,&r))return false;
+            return true;
+        };
+        if(free(preferred,0))return preferred;
+        // Any clear rectangle can slide until it meets an obstacle or the
+        // work area. Test these edges rather than scanning screen pixels.
+        for(int spacing:{px(gap*scale),0}){
+            const int inset=spacing?px(24*scale):0;
+            using Edges=std::array<LONG,3+2*(cardCount+1)>;
+            Edges xs{preferred.x,work.right-w-inset},ys{preferred.y,work.top+inset};
+            int count=2;
+            auto add=[&](const RECT& r,int pad){
+                if(IsRectEmpty(&r))return;
+                xs[count]=r.left-pad-w;ys[count++]=r.top-pad-h;
+                xs[count]=r.right+pad;ys[count++]=r.bottom+pad;
+            };
+            for(const auto& r:occupied)add(r,spacing);
+            add(dock,0);
+            xs[count]=work.left+inset;ys[count++]=work.bottom-h-inset;
+            POINT best{};
+            long distance=LONG_MAX;
+            for(int j=0;j<count;++j)for(int i=0;i<count;++i){
+                auto p=limit({xs[i],ys[j]});
+                auto d=std::abs(p.x-preferred.x)+std::abs(p.y-preferred.y);
+                if(d<distance&&free(p,spacing)){distance=d;best=p;}
+            }
+            if(distance<LONG_MAX)return best;
+        }
+        return preferred;
     }
     void remember(POINT top,Slot& s,const wchar_t* display) const {
         auto p=limit(top);
@@ -51,10 +104,26 @@ struct Layout {
         return limit(q);
     }
 };
-inline Layout measure(RECT w,unsigned dpi,int zoom,int index){
+inline Layout measure(RECT w,unsigned dpi,int zoom,int index,bool musicVisible=true,
+                      const std::array<bool,cardCount>& widths=defaultWidths){
     zoom=std::clamp(zoom,minZoom,maxZoom);
+    const bool calendar=widths[int(Kind::Calendar)];
+    const bool paired=!widths[int(Kind::Tasks)]&&!widths[int(Kind::Weather)];
+    const bool large=index==int(Kind::Music)||(index!=int(Kind::Clock)&&widths[index]);
     float s=std::min({dpi/96.f*zoom*.01f,(w.right-w.left)/(wide+48.f),(w.bottom-w.top)/(3*side+2*gap+48.f)});
+    // Prefer a clock beside the wide calendar, or above it in portrait.
+    // Allow the music row to wrap to a second column on short displays.
+    auto stack=[&](int rows){return (w.bottom-w.top)/(rows*side+(rows-1)*gap+48.f);};
+    const int rows=3+int(musicVisible)-int(paired);
+    const float columns=(w.right-w.left)/(2*wide+gap+48.f);
+    const float beside=(w.right-w.left)/(wide+gap+side+48.f);
+    float cap=std::max(columns,stack(rows));
+    if(calendar)cap=std::max(std::min(cap,beside),stack(rows+1));
+    s=std::min(s,cap);
     s=std::max(.2f,s);
-    return {w,s,px(s*(index>=2?wide:side)),px(s*side),px(s*margin)};
+    return {w,s,px(s*(large?wide:side)),px(s*side),px(s*margin),calendar,calendar&&s<=beside,paired};
+}
+inline Layout measure(RECT w,unsigned dpi,const State& state,Kind kind){
+    return measure(w,dpi,state.zoom,int(kind),state.slots[int(Kind::Music)].visible,state.doubleWidth);
 }
 } // namespace widgets

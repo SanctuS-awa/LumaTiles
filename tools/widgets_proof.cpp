@@ -93,8 +93,7 @@ struct Child {
     PROCESS_INFORMATION process{};
     static constexpr std::array<PCWSTR,4> titles{
         L"LumaWidgets.Clock",L"LumaWidgets.Calendar",L"LumaWidgets.Tasks",L"LumaWidgets.Weather"};
-    std::array<Card,widgets::cardCount> cards{};
-    static_assert(titles.size()==widgets::cardCount);
+    std::array<Card,titles.size()> cards{};
     HWND dockWindow{};
     HWND findDock() const {
         HWND w=nullptr;
@@ -370,6 +369,7 @@ void run(const fs::path& exe,const fs::path& out,bool record){
     const auto data=out/L"data";
     const auto pinCount=demoPins(data);
     widgets::State state;
+    state.slots[int(widgets::Kind::Music)].visible=false; // Four-card wallpaper fixture.
     state.tasks={{L"去花店取一束郁金香"},{L"整理周末拍的照片"},
                  {L"晚饭后去湖边散步"},{L"给咖啡机换滤芯",true}};
     expect(widgets::saveState(data,state),"cannot seed private test state");

@@ -639,6 +639,10 @@ void testSettings(Child& app,const fs::path& program,const fs::path& folder,std:
     require(visibleCards()==widgets::cardCount-1,"hide weather through Dock menu");
     chooseOption(app,L'G',L'4');
     require(visibleCards()==widgets::cardCount,"restore weather through Dock menu");
+    chooseOption(app,L'G',L'5');
+    require(visibleCards()==widgets::cardCount-1,"hide music through Dock menu");
+    chooseOption(app,L'G',L'5');
+    require(visibleCards()==widgets::cardCount,"restore music through Dock menu");
     log<<"native_dock_widget_menu=1\n";
     dock::Config c;
     chooseOption(app,L'S',L'3');

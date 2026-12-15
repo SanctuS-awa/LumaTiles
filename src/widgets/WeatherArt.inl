@@ -175,70 +175,94 @@ std::wstring_view condition(int code){
 void Art::weather(){
     const auto& data=v.weather;
     WeatherSymbols icons(*this);
-    const bool active=v.hovered==WeatherCity || v.pressed==WeatherCity || v.focus==WeatherCity;
-    auto chevron=[&](float x,float y){
-        auto c=active ? ink : subtle;
-        stroke(Point2F(x-1.8f,y-3.5f),Point2F(x+1.8f,y),1.6f,c);
-        stroke(Point2F(x+1.8f,y),Point2F(x-1.8f,y+3.5f),1.6f,c);
-    };
-    auto textWidth=[&](std::wstring_view text,Font font,float size,float maxWidth){
-        auto layout=resources.layout({font,size,true},text,maxWidth);
+    constexpr float left=18.f;
+    const float right=(v.wideCard?wide:side)-left;
+    auto widthOf=[](IDWriteTextLayout* text){
         DWRITE_TEXT_METRICS metrics{};
-        check(layout->GetMetrics(&metrics));
-        return std::min(maxWidth,metrics.width);
+        check(text->GetMetrics(&metrics));
+        return metrics.width;
     };
-    focus(WeatherCity,RectF(6,6,wide-6,side-6),22);
-    label(L"Open-Meteo",Font::Numeral,11.f,300,152,72,subtle);
+    auto trailing=[&](std::wstring_view text,Font face,float size,float edge,float y,ColorF color){
+        auto glyphs=resources.layout({face,size,true},text,right-left);
+        const float x=edge-widthOf(glyphs.Get());
+        drawText(glyphs.Get(),Point2F(x,y-40.f),size,color);
+        return x;
+    };
+    // Keep the interaction cue beside the measured, possibly ellipsized name.
+    // Only keyboard navigation needs a visible focus ring.
+    auto city=[&](std::wstring_view name,float x,float y,float end){
+        const float room=end-x-15.f;
+        auto glyphs=resources.layout({Font::City,18.f,true},name,room);
+        drawText(glyphs.Get(),Point2F(x,y-40.f),18,ink);
+        const float tip=x+std::min(room,widthOf(glyphs.Get()))+10;
+        const auto color=v.pressed==WeatherCity?ink:subtle;
+        stroke(Point2F(tip-2,y-3.5f),Point2F(tip+1.5f,y),1.55f,color);
+        stroke(Point2F(tip+1.5f,y),Point2F(tip-2,y+3.5f),1.55f,color);
+        focus(WeatherCity,RectF(x-5,y-14,tip+7,y+14),8);
+    };
+
+    // Both sizes keep the city and current reading. Use the condition line
+    // for transient status instead of reserving a permanent footer.
     if(!data.valid){
-        const bool empty=data.city.empty() && !data.loading && data.error.empty();
-        icons.icon(1,true,75,79,active ? 74.f : 71.f);
-        if(empty){
-            label(L"天气",Font::Title,20,134,56,194,ink,true);
-            label(L"选择城市",Font::Title,16,134,85,175,active ? blue : ink,true);
-            chevron(211,85);
-            label(L"查看当前天气与未来六小时预报",Font::Chinese,12.5f,134,111,198,subtle,true);
+        const bool empty=data.city.empty()&&!data.loading&&data.error.empty();
+        const auto name=data.city.empty()?L"选择城市":data.city;
+        const auto status=data.loading?L"正在更新天气…":
+                          data.error.empty()?L"右键可刷新天气":data.error;
+        if(v.wideCard){
+            icons.icon(1,true,53,84,62);
+            city(name,102,69,right);
+            label(empty?L"查看实况和未来六小时天气":status,Font::Item,14,102,99,right-102,subtle,true);
         }else{
-            label(data.city.empty() ? L"天气" : data.city,Font::City,18,134,57,190,ink,true);
-            label(data.loading ? L"正在更新天气…" :
-                   data.error.empty() ? L"右键可刷新天气" : data.error,
-                   Font::Chinese,14,134,84,193,ink,true);
-            label(data.city.empty()?L"选择城市":L"更换城市",Font::Chinese,13,134,108,90,active ? blue : subtle,true);
-            chevron(198,108);
+            city(name,left,27,right);
+            icons.icon(1,true,84,83,63);
+            label(empty?L"查看当地天气":status,Font::Item,14,84,137,right-left,subtle);
         }
         return;
     }
-    const auto& city=data.city;
-    label(city,Font::City,16,18,21,146,ink,true);
-    chevron(28+textWidth(city,Font::City,16,146),21);
 
-    const auto temp=std::to_wstring(data.temp);
-    label(temp,Font::Time,44,15,50,107,ink,true);
-    label(L"°C",Font::Time,19,18+textWidth(temp,Font::Time,44,107),42,38,ink,true);
-    icons.icon(data.code,data.day,206,40,51);
-    auto right=[&](std::wstring_view text,Font font,float size,float y){
-        float w=textWidth(text,font,size,103);
-        label(text,font,size,332-w,y,104,ink,true);
+    auto summary=[&](float x,float y,float room){
+        if(!data.error.empty())
+            label(data.error+L" · 上次预报",Font::Item,12,x,y,room,subtle,true);
+        else if(data.loading)
+            label(L"正在更新…",Font::Item,14,x,y,room,subtle,true);
+        else
+            label(condition(data.code),Font::Chinese,14,x,y,room,subtle,true);
     };
-    right(condition(data.code),Font::Title,16,29);
-    right(L"高 "+std::to_wstring(data.high)+L"°  低 "+std::to_wstring(data.low)+L"°",
-          Font::Chinese,12.5f,53);
-    dc->DrawLine(Point2F(18,76),Point2F(332,76),brush(alpha(ink,.22f)),.8f);
+    const auto range=L"最高 "+std::to_wstring(data.high)+L"°  最低 "+std::to_wstring(data.low)+L"°";
+    if(!v.wideCard){
+        // On the square, give the reading and symbol their own row. Even
+        // subzero temperatures must leave a clear gutter before the icon.
+        city(data.city,left,27,right);
+        const auto reading=std::to_wstring(data.temp)+L"°";
+        const auto run=resources.layout({Font::Numeral,47.f,true},reading,right-left);
+        const float size=47.f*std::min(1.f,82.f/std::max(1.f,widthOf(run.Get())));
+        label(reading,Font::Numeral,size,left-2,68,86,ink,true);
+        icons.icon(data.code,data.day,128,69,data.code==3?48.f:43.f);
+        summary(left,111,right-left);
+        label(range,Font::Chinese,12.5f,left,138,right-left,subtle,true);
+        return;
+    }
 
+    // Current conditions form a single line of sight: symbol, place, reading.
+    // Measure the signed temperature first so long names cannot touch it.
+    icons.icon(data.code,data.day,44,43,data.code==3?55.f:50.f);
+    const float unit=trailing(L"°C",Font::Time,16,right,24,ink);
+    const float number=trailing(std::to_wstring(data.temp),Font::Numeral,39,unit-2,30,ink);
+    city(data.city,82,29,number-12);
+    const float rangeStart=trailing(range,Font::Chinese,12.5f,right,57,subtle);
+    summary(82,57,rangeStart-90);
+
+    // The future hours are six equal columns, using the city's local day.
+    // Use spacing instead of a rule through the glass to separate the groups.
+    const float pitch=(right-left)/6;
     int last=-1;
     for(int i=0;i<6;++i){
         const auto& h=data.hours[i];
-        const float x=40.f+i*54.f;
-        // Use the forecast's own local hours, independent of the PC timezone.
-        const auto when=(h.hour<last ? L"明日" : L"")+std::to_wstring(h.hour)+L"时";
-        label(when,Font::Chinese,11.5f,x,89,53,ink);
-        icons.icon(h.code,h.day,x,110,22);
-        label(std::to_wstring(h.temp)+L"°",Font::Numeral,14.5f,x,132,50,ink);
+        const float x=left+(i+.5f)*pitch;
+        const auto when=(h.hour<last?L"明日":L"")+std::to_wstring(h.hour)+L"时";
+        label(when,Font::Chinese,11.5f,x,90,pitch,subtle);
+        icons.icon(h.code,h.day,x,115,24);
+        label(std::to_wstring(h.temp)+L"°",Font::Time,15,x,141,pitch,ink);
         last=h.hour;
     }
-    if(!data.error.empty())
-        label(data.error+L" · 上次预报",Font::Chinese,10.5f,18,152,204,subtle,true);
-    else if(data.loading)
-        label(L"正在更新…",Font::Chinese,10.5f,18,152,202,subtle,true);
-    else
-        label(L"当地时间",Font::Chinese,10.5f,18,152,202,subtle,true);
 }

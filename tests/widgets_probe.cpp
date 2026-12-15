@@ -1,6 +1,7 @@
 #include "../src/widgets/Storage.h"
 #include "../src/widgets/Layout.h"
 #include "../src/DockShell.h"
+#include "TaskRecording.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -19,6 +20,8 @@ constexpr auto clockName = L"LumaWidgets.Clock";
 constexpr auto calendarName = L"LumaWidgets.Calendar";
 constexpr auto tasksName = L"LumaWidgets.Tasks";
 constexpr auto weatherName = L"LumaWidgets.Weather";
+constexpr auto musicName = L"LumaWidgets.Music";
+constexpr UINT musicCommand = 213;
 constexpr UINT weatherCommand = 208;
 constexpr UINT clearCityCommand = 210;
 constexpr auto cardClass = L"LumaWidgets.Card";
@@ -70,9 +73,10 @@ struct Process {
         }
         CloseHandle(process);
     }
-    void launch(const fs::path& exe) {
+    void launch(const fs::path& exe,bool preview=false) {
         std::wstring cmd = L"\"" + exe.wstring() + L"\" \"--data-dir=" +
                            dir.wstring() + L"\" --test";
+        if(preview)cmd+=L" --preview";
         STARTUPINFOW si{};
         si.cb = sizeof si;
         PROCESS_INFORMATION pi{};
@@ -83,10 +87,10 @@ struct Process {
         process = pi.hProcess;
         pid = pi.dwProcessId;
         note("Launched PID " + std::to_string(pid));
-        until("Dock and four cards in the same PID", [&]{ return dock() && allCards(); }, 20s);
+        until("Dock and five cards in the same PID", [&]{ return dock() && allCards(); }, 20s);
         Sleep(200);
         checkDock(dock());
-        note("PASS Dock + clock + calendar + tasks + weather all owned by PID " + std::to_string(pid));
+        note("PASS Dock + clock + calendar + tasks + weather + music all owned by PID " + std::to_string(pid));
     }
     HWND find(PCWSTR name, PCWSTR cls=cardClass) const {
         if (!process || WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return nullptr;
@@ -96,7 +100,7 @@ struct Process {
     }
     HWND dock() const { return find(nullptr, dockClass); }
     bool allCards() const {
-        return find(clockName) && find(calendarName) && find(tasksName) && find(weatherName);
+        return find(clockName) && find(calendarName) && find(tasksName) && find(weatherName) && find(musicName);
     }
     void checkDock(HWND expected) const {
         require(owns(expected) && expected == dock() && !IsIconic(expected), "Dock still visible");
@@ -132,15 +136,18 @@ struct Process {
     void expectGlass(int preset, const char* description) const {
         const std::string name = std::string(description) + " glass preset " + std::to_string(preset);
         note("Checking " + name);
+        // A covered Dock sleeps. Reveal only this test instance before
+        // checking the preset from its most recently presented frame.
+        post(dock(), WM_APP + 51);
         until("shared preset presented and persisted", [&] {
-            for (HWND w : {dock(),find(clockName),find(calendarName),find(tasksName),find(weatherName)}) {
+            for (HWND w : {dock(),find(clockName),find(calendarName),find(tasksName),find(weatherName),find(musicName)}) {
                 if (!owns(w) || reinterpret_cast<INT_PTR>(GetPropW(w, L"GlassPreset")) != preset+1)
                     return false;
             }
             ::dock::Config config;
             return ::dock::load(dir.wstring(), config) && config.material == preset;
         });
-        note("PASS " + name + " on Dock and four cards, saved to Dock config");
+        note("PASS " + name + " on Dock and five cards, saved to Dock config");
     }
     void setGlass(HWND source, int preset, const char* description) const {
         post(source, WM_COMMAND, WPARAM(20 + preset));
@@ -160,7 +167,7 @@ struct Process {
         require(GetWindowRect(w, &r) != FALSE, "GetWindowRect");
         return r;
     }
-    void dimensions(HWND w, int index) const {
+    void dimensions(HWND w, int index, const State& state={}) const {
         auto r = rect(w);
         auto dpi = GetDpiForWindow(w);
         MONITORINFO mi{};
@@ -168,7 +175,7 @@ struct Process {
         require(dpi && GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST), &mi),
                 "card monitor and DPI");
         // Default layout may be scaled down to fit short or very high DPI displays.
-        const auto layout = widgets::measure(mi.rcWork,dpi,100,index);
+        const auto layout = widgets::measure(mi.rcWork,dpi,state,widgets::Kind(index));
         note("Window " + std::to_string(r.left) + "," + std::to_string(r.top) + " " +
              std::to_string(r.right-r.left) + "x" + std::to_string(r.bottom-r.top) + " dpi=" +
              std::to_string(dpi));
@@ -186,8 +193,9 @@ struct Process {
         auto point = at(w, x, y);
         post(w, WM_MOUSEMOVE, 0, point);
         Sleep(60);
+        // Queue the pair together so incidental hardware motion during
+        // capture cannot turn a synthetic click into a drag.
         post(w, WM_LBUTTONDOWN, MK_LBUTTON, point);
-        Sleep(60);
         post(w, WM_LBUTTONUP, 0, point);
     }
     // This property is set by the private --test instance only. A missing
@@ -206,6 +214,24 @@ struct Process {
         }
         note(std::string("PASS weather idle, no city or forecast: ")+stage);
     }
+    void exerciseMusic() const {
+        HWND panel=dock();
+        RECT body=rect(find(musicName));
+        int pad=MulDiv(widgets::margin,body.bottom-body.top,widgets::side+2*widgets::margin);
+        InflateRect(&body,-pad,-pad);
+        for(auto sibling:{clockName,calendarName,tasksName,weatherName}){
+            RECT r=rect(find(sibling)),overlap{};
+            InflateRect(&r,-pad,-pad);
+            require(!IntersectRect(&overlap,&body,&r),"music body overlaps another card");
+        }
+        post(panel, WM_COMMAND, musicCommand);
+        until("hide only music", [&]{return !find(musicName);});
+        require(find(clockName)&&find(calendarName)&&find(tasksName)&&find(weatherName),"music hidden independently");
+        expect("hide music and keep online lyrics off", [](const State& s){return !s.slots[4].visible && !s.musicOnline;});
+        post(panel, WM_COMMAND, musicCommand);
+        until("restore music", [&]{return allCards();});
+        expect("restore music", [](const State& s){return s.slots[4].visible && !s.musicOnline;});
+    }
     void exerciseWeather() const {
         HWND panel=dock();
         const auto tasks=rect(find(tasksName)), weather=rect(find(weatherName));
@@ -222,7 +248,7 @@ struct Process {
         }
         post(panel, WM_COMMAND, weatherCommand);
         until("hide weather alone", [&]{return !find(weatherName);});
-        require(find(clockName) && find(calendarName) && find(tasksName),"only weather hidden");
+        require(find(clockName) && find(calendarName) && find(tasksName) && find(musicName),"only weather hidden");
         expect("Dock hides weather", [](const State& s){return !s.slots[3].visible && s.city.empty();});
         checkDock(panel);
         post(panel, WM_COMMAND, weatherCommand);
@@ -277,38 +303,47 @@ struct Process {
         checkDock(dock());
         note("PASS real forecast presented without device location");
     }
-    void submitTask(bool cancel, bool editing=false) const {
+    void submitTask(bool cancel, bool editing=false,bool capture=false,bool compact=false) const {
         auto tasks = find(tasksName);
+        const int addX=compact?143:321;
         if (editing) {
             post(tasks, WM_COMMAND, focusCommand);
             post(tasks, WM_KEYDOWN, VK_DOWN); // Add button -> first task
             post(tasks, WM_KEYDOWN, VK_F2);
         } else {
-            click(tasks, 321, 25);
+            click(tasks, addX, 25);
         }
-        HWND dlg{}, edit{};
-        until("task editor appears", [&]{
-            dlg = find(editing ? L"编辑待办" : L"添加待办", L"#32770");
-            if (dlg) edit = GetDlgItem(dlg, 100);
-            return dlg && owns(edit);
+        HWND edit{};
+        until("inline task editor appears", [&]{
+            edit=GetDlgItem(tasks,100);
+            return owns(edit)&&IsWindowVisible(edit)&&GetPropW(tasks,L"TaskEntryLength");
         });
+        require(GetParent(edit)==tasks && !find(nullptr,L"#32770"),"unexpected task dialog");
+        auto field=rect(edit),body=rect(tasks);
+        require(field.left>body.left&&field.right<body.right&&field.top>body.top&&field.bottom<body.bottom,"editor outside card");
+        require(SendMessageW(edit,EM_GETLIMITTEXT,0,0)==120,"task length limit");
         auto text = cancel ? L"取消后不应保存这一条" : editing ? updated : reminder;
-        // Cross-process WM_SETTEXT requires synchronous pointer marshalling.
-        DWORD_PTR result{};
+        GUITHREADINFO info{sizeof(info)};
+        require(GetGUIThreadInfo(GetWindowThreadProcessId(edit,nullptr),&info)&&info.hwndFocus==edit,
+                "native input focus is inside the task card");
         if (editing) {
+            DWORD_PTR result{};
             wchar_t content[121]{};
             require(SendMessageTimeoutW(edit, WM_GETTEXT, 121, reinterpret_cast<LPARAM>(content),
                                        SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &result) &&
                     !wcscmp(content, reminder), "editor shows existing text");
         }
-        require(SendMessageTimeoutW(edit, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(text),
-                                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &result) && result,
-                "editor accepts Chinese");
-        const int id = cancel ? IDCANCEL : IDOK;
-        auto button = GetDlgItem(dlg, id);
-        require(owns(button) && IsWindowEnabled(button), "dialog button");
-        post(dlg, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(button));
-        until("task editor closes", [&]{ return !owns(dlg); });
+        for(const wchar_t* p=text;*p;++p)post(edit,WM_CHAR,*p,1);
+        until("updated task text drawn", [&]{
+            return size_t(GetPropW(tasks,L"TaskEntryLength"))==wcslen(text)+1;
+        });
+        require(HIWORD(SendMessageW(edit,EM_GETSEL,0,0))==wcslen(text),"caret follows typed characters");
+        if(capture){
+            Sleep(320);
+            window_probe::capture(*this,tasks,dir/(compact?L"entry-1x1.png":L"entry.png"));
+            click(tasks,addX,25);
+        }else post(edit,WM_KEYDOWN,cancel?VK_ESCAPE:VK_RETURN);
+        until("inline task editor closes", [&]{ return !owns(edit); });
         Sleep(100);
     }
     RECT drag(HWND w, bool cancel) const {
@@ -355,6 +390,76 @@ struct Process {
 bool completed(const State& s) {
     return s.tasks.size() == 1 && s.tasks[0].text == updated && s.tasks[0].done;
 }
+void sizes(const fs::path& exe,const fs::path& dir,bool wide){
+    using namespace std::chrono;
+    SYSTEMTIME now{};GetLocalTime(&now);
+    const int y=now.wYear,m=now.wMonth,d=now.wDay;
+    const auto shown=year{y}/unsigned(m);
+    State state;
+    state.inkMode=2;
+    state.doubleWidth={false,wide,wide,wide,true};
+    state.tasks={{L"下载LumaTiles应用"}};
+    state.dates={{y,m,d,L"初见纪念日"},{y,m,d==7?5:7,L"小满的生日"},{y,m,d==24?26:24,L"家庭日"}};
+    std::sort(state.dates.begin(),state.dates.end(),[](const auto& a,const auto& b){return a.day<b.day;});
+    dock::Config cfg;
+    cfg.wallpaperMode=2;
+    require(widgets::saveState(dir,state)&&dock::save(dir.wstring(),cfg),"seed width preview");
+    Process child(dir);
+    child.launch(exe,true);
+    Sleep(440);
+    const auto calendar=child.find(calendarName),tasks=child.find(tasksName),weather=child.find(weatherName);
+    const std::array<HWND,widgets::cardCount> windows{child.find(clockName),calendar,tasks,weather,child.find(musicName)};
+    std::array<RECT,widgets::cardCount> bodies{};
+    for(int i=0;i<widgets::cardCount;++i){
+        child.dimensions(windows[i],i,state);
+        auto& r=bodies[i];
+        r=child.rect(windows[i]);
+        const auto pad=MulDiv(widgets::margin,r.bottom-r.top,widgets::side+2*widgets::margin);
+        InflateRect(&r,-pad,-pad);
+        const auto aspect=double(r.right-r.left)/(r.bottom-r.top);
+        const bool expectWide=i==4||(i!=0&&wide);
+        require(std::abs(aspect-(expectWide?double(widgets::wide)/widgets::side:1.))<.04,"actual card aspect ratio");
+        for(int j=0;j<i;++j){
+            RECT overlap{};
+            require(!IntersectRect(&overlap,&r,&bodies[j]),"automatic widget placement overlaps");
+        }
+    }
+    note(wide?"PASS three wide cards plus fixed clock/music":"PASS three square cards plus fixed clock/music");
+    window_probe::capture(child,tasks,dir/(wide?L"tasks-1x2.png":L"tasks-1x1.png"));
+    window_probe::capture(child,weather,dir/(wide?L"weather-1x2.png":L"weather-1x1.png"));
+    window_probe::capture(child,calendar,dir/(wide?L"calendar-1x2.png":L"calendar-1x1.png"));
+    // Derive today's actual grid cell from the local month, including six-week months.
+    const int leading=int(weekday{sys_days{shown/1}}.iso_encoding())-1;
+    const int weeks=(leading+int(unsigned((shown/last).day()))+6)/7;
+    const int index=leading+d-1;
+    const int x=widgets::px(84.f+(index%7-3)*20.3f);
+    const int row=widgets::px(103.f+(index/7-(weeks-1)*.5f)*(weeks==6?16.65f:weeks==5?20.f:24.f));
+    child.post(calendar,WM_MOUSEMOVE,0,child.at(calendar,x,row));
+    child.until("hovered special date rendered",[&]{
+        return INT_PTR(GetPropW(calendar,L"DateHover"))==d;
+    });
+    Sleep(340);
+    window_probe::capture(child,calendar,dir/(wide?L"calendar-1x2-hover.png":L"calendar-1x1-hover.png"));
+    child.post(calendar,WM_MOUSELEAVE);
+    child.until("left special date",[&]{return !GetPropW(calendar,L"DateHover");});
+    note("PASS calendar hover enters and leaves the marked current day");
+    if(!wide){
+        child.submitTask(false,false,true,true);
+        auto correct=[&](const State& s){
+            return s.dates==state.dates&&s.tasks.size()==2&&s.tasks[0].text==reminder&&
+                   s.tasks[1].text==state.tasks[0].text&&!s.tasks[1].done;
+        };
+        child.expect("compact inline entry preserves calendar dates",correct);
+        child.submitTask(true,false,false,true);
+        child.expect("compact cancel leaves dates and tasks intact",correct);
+        child.click(tasks,25,60);
+        child.expect("compact task checked",[&](const State& s){return correct(s)&&s.tasks[0].done;});
+        Sleep(760);
+        child.click(tasks,25,60);
+        child.expect("compact task unchecked",[&](const State& s){return correct(s)&&!s.tasks[0].done;});
+    }
+    child.close();
+}
 void run(const fs::path& exe, const fs::path& dir) {
     Process child(dir);
     child.launch(exe);
@@ -365,6 +470,8 @@ void run(const fs::path& exe, const fs::path& dir) {
     child.dimensions(calendar, 1);
     child.dimensions(tasks, 2);
     child.dimensions(child.find(weatherName), 3);
+    child.dimensions(child.find(musicName), 4);
+    child.exerciseMusic();
     child.exerciseWeather();
     child.click(clock, 84, 84);
     child.expect("digital clock", [](const State& s){ return s.digital; });
@@ -384,10 +491,25 @@ void run(const fs::path& exe, const fs::path& dir) {
     });
     child.click(tasks, 25, 58);
     child.expect("cancel add and toggle done", completed);
+    BOOL animate=TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&animate,0);
+    auto verifyMotion=[&]{
+        if(animate)child.until("particle motion started",[&]{return GetPropW(tasks,L"TaskEffect")!=nullptr;});
+        child.until("particle motion settled",[&]{return !GetPropW(tasks,L"TaskEffect");});
+    };
+    verifyMotion();
+    child.click(tasks,27,60);
+    child.expect("undo completed task",[](const State& s){return s.tasks.size()==1&&!s.tasks[0].done;});
+    verifyMotion();
+    child.click(tasks,27,60);
+    child.expect("complete again",completed);
+    verifyMotion();
+    note("PASS check and uncheck animation lifecycle");
     child.setGlass(clock, 1, "clock selects");
     child.setGlass(tasks, 2, "tasks select");
     child.setGlass(calendar, 0, "calendar selects");
     child.setGlass(child.find(weatherName), 2, "weather selects");
+    child.setGlass(child.find(musicName), 0, "music selects");
     child.setGlass(dock, 1, "Dock selects");
     child.setGlass(dock, 0, "Dock selects");
     child.setGlass(dock, 2, "Dock selects");
@@ -400,14 +522,15 @@ void run(const fs::path& exe, const fs::path& dir) {
     child.post(dock, WM_COMMAND, 201);
     child.until("hide calendar", [&]{ return !child.find(calendarName); });
     child.checkDock(dock);
-    require(child.find(clockName) && child.find(tasksName) && child.find(weatherName), "only calendar hidden");
+    require(child.find(clockName) && child.find(tasksName) && child.find(weatherName) && child.find(musicName), "only calendar hidden");
     child.expect("Dock hides calendar", [](const State& s){ return !s.slots[1].visible; });
     child.post(dock, WM_COMMAND, 201);
     child.until("show calendar", [&]{ return child.find(calendarName); });
     child.expect("Dock restores calendar", [](const State& s){ return s.slots[1].visible; });
     child.post(dock, WM_COMMAND, 204);
     child.until("hide all cards", [&]{ return !child.find(clockName) && !child.find(calendarName)
-                                               && !child.find(tasksName) && !child.find(weatherName); });
+                                               && !child.find(tasksName) && !child.find(weatherName)
+                                               && !child.find(musicName); });
     child.checkDock(dock);
     child.post(dock, WM_COMMAND, 204);
     child.until("restore all cards", [&]{ return child.allCards(); });
@@ -432,7 +555,8 @@ void run(const fs::path& exe, const fs::path& dir) {
     child.expect("restart retained settings and tasks", [&](const State& s){
         return completed(s) && s.slots[0].x == before.slots[0].x &&
                s.slots[0].y == before.slots[0].y && s.digital && s.slots[1].visible &&
-               s.slots[3].visible && s.city.empty() && s.latitude==0 && s.longitude==0 && s.inkMode == 1;
+               s.slots[3].visible && s.city.empty() && s.latitude==0 && s.longitude==0 && s.inkMode == 1 &&
+               s.slots[4].visible && !s.musicOnline;
     });
     child.click(child.find(clockName), 84, 84);
     child.expect("live restored clock toggles back and retains task", [](const State& s){
@@ -445,7 +569,10 @@ void run(const fs::path& exe, const fs::path& dir) {
 int wmain(int argc, wchar_t** argv) {
     try {
         bool live=argc==4 && std::wstring_view(argv[3])==L"--live";
-        require(argc == 3 || live, "usage: widgets_probe.exe path/to/LumaTiles.exe new-test-directory [--live]");
+        const bool green=argc==4&&std::wstring_view(argv[3])==L"--capture-green";
+        bool capture=green||(argc==4&&std::wstring_view(argv[3])==L"--capture");
+        const bool widths=argc==4&&std::wstring_view(argv[3])==L"--sizes";
+        require(argc == 3 || live || capture || widths, "usage: widgets_probe.exe path/to/LumaTiles.exe new-test-directory [--live|--capture|--capture-green|--sizes]");
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         const auto exe = fs::absolute(argv[1]).lexically_normal();
         auto dir = fs::absolute(argv[2]).lexically_normal();
@@ -454,7 +581,37 @@ int wmain(int argc, wchar_t** argv) {
         require(fs::create_directories(dir), "refusing to reuse an existing test directory");
         logFile.open(dir / L"probe.log");
         require(logFile.good(), "cannot open probe.log");
-        if(live){
+        if(widths){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            struct Apartment{~Apartment(){winrt::uninit_apartment();}} apartment;
+            sizes(exe,dir,true);
+            sizes(exe,dir,false);
+        }else if(capture){
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            struct Apartment{~Apartment(){winrt::uninit_apartment();}} apartment;
+            Process child(dir);
+            State state;
+            state.tasks={{L"取回冲洗好的照片"},{L"给阳台的薄荷浇水",true}};
+            state.zoom=120;
+            if(green)state.taskTint=1;
+            dock::Config cfg;
+            cfg.wallpaperMode=2;
+            require(widgets::saveState(dir,state)&&dock::save(dir.wstring(),cfg),"seed preview");
+            child.launch(exe,true);
+            const auto tasks=child.find(tasksName);
+            Sleep(500);
+            window_probe::capture(child,child.find(weatherName),dir/L"weather.png");
+            child.submitTask(false,false,true);
+            child.expect("save inline via check button",[](const State& s){return s.tasks.size()==3&&s.tasks[0].text==reminder;});
+            Sleep(420);
+            window_probe::capture(child,tasks,dir/L"tasks.png");
+            window_probe::recordTasks(child,tasks,dir/L"check.gif",[&]{child.click(tasks,27,60);});
+            child.expect("check followed by undo",[](const State& s){return s.tasks.size()==3&&!s.tasks[0].done;});
+            child.click(tasks,27,60);
+            Sleep(820);
+            window_probe::capture(child,tasks,dir/L"done.png");
+            child.close();
+        }else if(live){
             Process child(dir);
             child.launch(exe);
             child.expectWeatherIdle("before explicit city selection");
@@ -475,6 +632,9 @@ int wmain(int argc, wchar_t** argv) {
         }else run(exe, dir);
         note("PASS all widget integration checks");
         return 0;
+    } catch (const winrt::hresult_error& e) {
+        note("FAIL WGC "+std::to_string(e.code().value)+" "+winrt::to_string(e.message()));
+        return 1;
     } catch (const std::exception& e) {
         note(std::string("FAIL ") + e.what());
         return 1;

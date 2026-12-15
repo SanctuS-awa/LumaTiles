@@ -4,10 +4,10 @@ void Card::command(int cmd,int task,HWND owner){
     auto& a=*app;auto& s=a.state;
     if(a.modal)return;
     if(cmd>=20 && cmd<=22){PostMessageW(a.dock,WM_COMMAND,cmd,0);return;}
-    if(cmd==OpenSettings){PostMessageW(a.dock,WM_COMMAND,OpenSettings,0);return;}
+    if(cmd==OpenSettings||cmd==OpenMaterial){PostMessageW(a.dock,WM_COMMAND,cmd,0);return;}
     if(cmd==Show){a.raise(owner);return;}
     if(cmd==Reset){
-        s.slots={};s.zoom=100;s.locked=false;
+        s.slots={};s.doubleWidth=defaultWidths;s.zoom=100;s.locked=false;
         a.save();a.raise(owner);return;
     }
     if(cmd==Refresh){PostMessageW(a.dock,WM_COMMAND,8,0);return;}
@@ -18,12 +18,15 @@ void Card::command(int cmd,int task,HWND owner){
     }
     if(cmd==Focus){
         SetForegroundWindow(hwnd);SetFocus(hwnd);keyMode=true;
-        view.focus=id==0?ToggleClock:id==1?Today:id==3?WeatherCity:Add;dirty=true;return;
+        view.focus=id==0?ToggleClock:id==1?Today:id==3?WeatherCity:
+            id==4?(view.music.track.canToggle?MusicPlay:MusicLyrics):Add;
+        dirty=true;return;
     }
     if(cmd==ToggleDisplay){s.digital=!s.digital;a.clock();a.cards[0].dirty=true;a.save();return;}
     if(cmd>=ChooseCity && cmd<=WeatherInfo){a.weather.command(a,cmd,owner);return;}
-    if((cmd>=ShowCard && cmd<ShowCard+3)||cmd==ShowWeather){
-        int k=cmd==ShowWeather?3:cmd-ShowCard;
+    if(cmd==MusicOptions||cmd==MusicOnline){a.music.action(a,cmd,owner);return;}
+    if((cmd>=ShowCard && cmd<ShowCard+3)||cmd==ShowWeather||cmd==ShowMusic){
+        int k=cmd==ShowWeather?3:cmd==ShowMusic?4:cmd-ShowCard;
         auto& slot=s.slots[k];
         slot.visible=!slot.visible;
         a.refreshAll(false);
@@ -35,17 +38,16 @@ void Card::command(int cmd,int task,HWND owner){
         if(!owner)owner=card.hwnd;
         if(cmd!=AddItem && (task<0||task>=int(s.tasks.size())))return;
         if(cmd==AddItem&&s.tasks.size()>=128){a.warn(L"已达 128 条，请先删除已完成的事项。");return;}
+        if(cmd!=RemoveItem){
+            card.beginEntry(cmd==EditItem?task:-1,owner);
+            return;
+        }
+        if(card.edit)return;
         a.modal=true;
-        if(cmd==RemoveItem){
-            const auto query=L"删除这条提醒事项？\n\n"+s.tasks[task].text;
-            if(MessageBoxW(owner,query.c_str(),L"LumaTiles",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES)
-                s.tasks.erase(s.tasks.begin()+task);
-        }else{
-            std::wstring text=cmd==EditItem?s.tasks[task].text:L"";
-            if(editTask(owner,text)){
-                if(cmd==EditItem)s.tasks[task].text=text;
-                else {s.tasks.insert(s.tasks.begin(),Task{text});card.view.firstTask=0;}
-            }else {a.modal=false;return;}
+        const auto query=L"删除这条提醒事项？\n\n"+s.tasks[task].text;
+        if(MessageBoxW(owner,query.c_str(),L"LumaTiles",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES){
+            s.tasks.erase(s.tasks.begin()+task);
+            card.view.effects.clear();
         }
         a.modal=false;
         card.view.hovered=None;card.over=false;card.page(0);
@@ -67,9 +69,7 @@ HMENU sub(HMENU parent,const wchar_t* title){
 void split(HMENU menu){AppendMenuW(menu,MF_SEPARATOR,0,nullptr);}
 }
 void App::addMaterialMenu(HMENU parent)const{
-    auto m=sub(parent,L"统一材质(&M)");
-    add(m,20,L"均衡(&1)");add(m,21,L"清透(&2)");add(m,22,L"厚晶(&3)");
-    CheckMenuRadioItem(m,20,22,20+glass.preset,MF_BYCOMMAND);
+    add(parent,OpenMaterial,L"调节统一材质…(&M)");
 }
 void App::addMenu(HMENU parent){
     if(!awake)return;
@@ -96,7 +96,7 @@ void App::addMenu(HMENU parent){
 }
 bool App::handle(int action){
     if(!awake || modal)return false;
-    if((action>=ShowCard && action<=ShowWeather)||(action>=Ink && action<=Ink+2)||(action>=Size && action<=Size+2)){
+    if((action>=ShowCard && action<=ShowWeather)||action==ShowMusic||(action>=Ink && action<=Ink+2)||(action>=Size && action<=Size+2)){
         cards[0].command(action);return true;
     }
     return false;
@@ -118,7 +118,10 @@ void Card::menu(POINT p,int task){
         add(m,AddItem,L"添加提醒事项…");
     }else if(id==0)add(m,ToggleDisplay,s.digital?L"切换为表盘":L"切换为数字时钟");
     else if(id==1)add(m,Today,L"回到本月");
-    else if(id==3){
+    else if(id==4){
+        add(m,MusicOptions,L"歌词选项…");
+        add(m,MusicOnline,L"在线匹配歌词",s.musicOnline);
+    }else if(id==3){
         add(m,ChooseCity,s.city.empty()?L"选择城市…":L"更换城市…");
         if(!s.city.empty()){
             AppendMenuW(m,MF_STRING|(view.weather.loading?MF_GRAYED:0),UpdateWeather,L"刷新天气");
@@ -142,8 +145,8 @@ void Card::menu(POINT p,int task){
     if(selected==Today)activate(Today);
     else if(selected==7)PostMessageW(a.dock,WM_CLOSE,0,0);
     else if(selected)command(selected,task);
-    if(selected==OpenSettings)returnFocus=nullptr;
-    else if(!keyMode)restoreFocus();
+    if(selected==OpenSettings||selected==OpenMaterial)returnFocus=nullptr;
+    else if(!keyMode&&!edit)restoreFocus();
 }
 void Card::restoreFocus(){
     DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);

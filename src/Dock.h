@@ -111,6 +111,7 @@ class App {
     void arranged();
     void changed();
     void selectMaterial(int index);
+    void setGlassPercent(int percent,bool commit);
     void add(Paths paths,int where);
     void open(int index);
     void choose(bool installed, HWND owner=nullptr);

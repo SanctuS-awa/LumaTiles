@@ -6,6 +6,7 @@
 
 namespace {
 constexpr auto className=L"LumaTiles.VisibilityProbe";
+constexpr auto settingsClass=L"LumaTiles.Settings";
 struct Fixture {
     HINSTANCE instance=GetModuleHandleW(nullptr);
     HWND owner{};
@@ -16,6 +17,8 @@ struct Fixture {
         wc.lpfnWndProc=DefWindowProcW;
         wc.lpszClassName=className;
         wc.hbrBackground=GetSysColorBrush(COLOR_WINDOW);
+        if(!RegisterClassW(&wc))return false;
+        wc.lpszClassName=settingsClass;
         if(!RegisterClassW(&wc))return false;
         owner=CreateWindowExW(WS_EX_TOOLWINDOW,className,L"",WS_POPUP,0,0,1,1,
                               nullptr,nullptr,instance,nullptr);
@@ -35,6 +38,7 @@ struct Fixture {
     ~Fixture(){
         if(owner)DestroyWindow(owner); // Also destroys the owned test popups.
         UnregisterClassW(className,instance);
+        UnregisterClassW(settingsClass,instance);
     }
 };
 }
@@ -46,23 +50,23 @@ int main(){
     CHECK(f.start());
     const HWND a=f.create(),b=f.create(),hidden=f.create(),cover=f.create();
     CHECK(a&&b&&cover&&hidden);
-    std::array<HWND,5> targets{a,nullptr,b,hidden,a};
+    std::array<HWND,6> targets{a,nullptr,b,hidden,a,b};
     auto bits=[&]{return dock::visibleGlass(targets);};
     CHECK(f.place(a,20,20,64,52)&&f.place(b,140,20,64,52));
-    CHECK(bits()==0b10101);
+    CHECK(bits()==0b110101);
     CHECK(f.place(cover,0,0,110,100));
-    CHECK(bits()==0b00100);
+    CHECK(bits()==0b100100);
     CHECK(f.place(cover,0,0,240,100));
     CHECK(bits()==0);
     CHECK(f.place(b,140,20,64,52));
-    CHECK(bits()==0b00100); // Only a is below the cover now.
+    CHECK(bits()==0b100100); // Only a is below the cover now.
     CHECK(f.place(cover,21,0,80,100));
-    CHECK(bits()==0b10101); // The first column of a remains exposed.
+    CHECK(bits()==0b110101); // The first column of a remains exposed.
     ShowWindow(cover,SW_HIDE);
     HWND translucent=f.create(WS_EX_LAYERED);
     CHECK(translucent&&SetLayeredWindowAttributes(translucent,0,128,LWA_ALPHA));
     CHECK(f.place(translucent,0,0,240,100));
-    CHECK(bits()==0b10101);
+    CHECK(bits()==0b110101);
     ShowWindow(translucent,SW_HIDE);
 
     HRGN bounds=CreateRectRgn(0,0,240,100);
@@ -71,12 +75,17 @@ int main(){
     DeleteObject(hole);
     CHECK(SetWindowRgn(cover,bounds,FALSE));
     CHECK(f.place(cover,0,0,240,100));
-    CHECK(bits()==0b10101); // Complex region, even though its bounding box encloses both.
+    CHECK(bits()==0b110101); // Complex region, even though its bounding box encloses both.
     CHECK(SetWindowRgn(cover,CreateRectRgn(0,0,110,100),FALSE));
-    CHECK(bits()==0b00100);
+    CHECK(bits()==0b100100);
     ShowWindow(cover,SW_HIDE);
+    HWND settings=CreateWindowExW(0,settingsClass,L"",WS_POPUP,0,0,1,1,f.owner,nullptr,f.instance,nullptr);
+    CHECK(settings&&SetWindowRgn(settings,CreateRoundRectRgn(0,0,240,100,44,44),FALSE));
+    CHECK(f.place(settings,0,0,240,100)&&bits()==0);
+    CHECK(f.place(settings,20,20,240,100)&&bits()==0b010001);
+    ShowWindow(settings,SW_HIDE);
     ShowWindow(a,SW_SHOWMINNOACTIVE);
-    CHECK(IsIconic(a)&&bits()==0b00100);
+    CHECK(IsIconic(a)&&bits()==0b100100);
     ShowWindow(b,SW_HIDE);
     CHECK(bits()==0);
     std::puts("PASS Z order, hidden/minimized, duplicate targets, translucent and clipped covers");

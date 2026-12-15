@@ -1,4 +1,5 @@
 #include "Storage.h"
+#include "TaskTint.h"
 #include <commctrl.h>
 #include <algorithm>
 #include <cstring>
@@ -14,8 +15,13 @@ constexpr wchar_t primary[] = L"widgets.dat";
 constexpr wchar_t recovery[] = L"widgets.bak";
 constexpr size_t maxTasks = 128, maxChars = 120, maxMonitor = 256, maxCity = 48;
 constexpr uint32_t legacyVersion = 0x01574d4c; // LMW + version 1, three cards
-constexpr uint32_t fileVersion = 0x02574d4c;   // LMW + version 2, four cards and location
-static_assert(std::tuple_size_v<decltype(State::slots)> == 4);
+constexpr uint32_t weatherVersion = 0x02574d4c; // LMW + version 2, four cards and location
+constexpr uint32_t musicVersion = 0x03574d4c;   // LMW + version 3, music card and online matching
+constexpr uint32_t tintVersion = 0x04574d4c;    // LMW + version 4, reminder tint
+constexpr uint32_t fileVersion = 0x05574d4c;    // LMW + version 5, card widths and special dates
+constexpr Kind adjustable[] = {Kind::Calendar,Kind::Tasks,Kind::Weather};
+constexpr size_t musicSlot = static_cast<size_t>(Kind::Music);
+static_assert(musicSlot == 4 && std::tuple_size_v<decltype(State::slots)> == musicSlot + 1);
 constexpr DWORD maxBytes = 64 * 1024;
 using Bytes = std::vector<BYTE>;
 
@@ -34,6 +40,12 @@ bool validLine(std::wstring_view s, size_t limit) {
 bool valid(const State& s) {
     if (s.zoom < minZoom || s.zoom > maxZoom) return false;
     if (s.inkMode < 0 || s.inkMode > 2 || s.tasks.size() > maxTasks) return false;
+    if (s.taskTint < 0 || s.taskTint >= taskTintCount) return false;
+    if (s.doubleWidth[int(Kind::Clock)] || !s.doubleWidth[int(Kind::Music)]) return false;
+    if (s.dates.size() > maxDates) return false;
+    for (const auto& date : s.dates)
+        if (!validDate(date.year,date.month,date.day) || !validLine(date.title,maxDateTitle) ||
+            trimmed(date.title).empty()) return false;
     if (!s.city.empty() && (!validLine(s.city, maxCity) || trimmed(s.city).empty())) return false;
     if (!(s.latitude >= -90 && s.latitude <= 90 &&
           s.longitude >= -180 && s.longitude <= 180)) return false;
@@ -64,16 +76,35 @@ Bytes encode(const State& s) {
         auto p = reinterpret_cast<const BYTE*>(v.data());
         result.insert(result.end(), p, p + sizeof(wchar_t) * v.size());
     };
-    put(fileVersion);
+    // Keep v2-v4 readable by previous releases whenever no fields would be lost.
+    const auto& music = s.slots[musicSlot];
+    const bool anyVisible = std::any_of(s.slots.begin(), s.slots.begin() + musicSlot,
+                                        [](const Slot& slot){return slot.visible;});
+    const bool saveDatesAndWidths = s.doubleWidth != defaultWidths || !s.dates.empty();
+    const bool saveTint = saveDatesAndWidths || s.taskTint != 0;
+    const bool saveMusic = saveTint || s.musicOnline || music.visible != anyVisible || music.placed ||
+                           !music.monitor.empty() || music.x != 0 || music.y != 0;
+    put(saveDatesAndWidths ? fileVersion : saveTint ? tintVersion : saveMusic ? musicVersion : weatherVersion);
     put(uint8_t(s.zoom)); put(uint8_t(s.inkMode));
     put(uint8_t(s.digital)); put(uint8_t(s.locked));
-    for (const auto& slot : s.slots) {
+    for (size_t i = 0; i < (saveMusic ? s.slots.size() : musicSlot); ++i) {
+        const auto& slot = s.slots[i];
         put(uint8_t(slot.visible)); put(uint8_t(slot.placed));
         text(slot.monitor); put(slot.x); put(slot.y);
     }
     put(uint16_t(s.tasks.size()));
     for (const auto& t : s.tasks) { put(uint8_t(t.done)); text(t.text); }
     text(s.city); put(s.latitude); put(s.longitude);
+    if (saveMusic) put(uint8_t(s.musicOnline));
+    if (saveTint) put(uint8_t(s.taskTint));
+    if (saveDatesAndWidths) {
+        for (Kind kind : adjustable) put(uint8_t(s.isWide(kind)));
+        put(uint16_t(s.dates.size()));
+        for (const auto& date : s.dates) {
+            put(uint16_t(date.year)); put(uint8_t(date.month)); put(uint8_t(date.day));
+            text(date.title);
+        }
+    }
     put(checksum(result));
     return result;
 }
@@ -103,12 +134,12 @@ bool decode(std::span<const BYTE> bytes, State& state) {
     uint32_t version, hash;
     uint8_t zoom, inkMode;
     uint16_t count;
-    if (!get(version) || (version != fileVersion && version != legacyVersion)
+    if (!get(version) || (version != fileVersion && version != tintVersion && version != musicVersion &&
+                         version != weatherVersion && version != legacyVersion)
         || !get(zoom) || !get(inkMode)
         || !flag(s.digital) || !flag(s.locked)) return false;
     s.zoom = zoom; s.inkMode = inkMode;
-    // A legacy file inherits only the new card's defaults, never stale output state.
-    const size_t slots = version == legacyVersion ? 3 : s.slots.size();
+    const size_t slots = version == legacyVersion ? 3 : version == weatherVersion ? 4 : s.slots.size();
     for (size_t i = 0; i < slots; ++i) {
         auto& slot = s.slots[i];
         if (!flag(slot.visible) || !flag(slot.placed) || !text(slot.monitor, maxMonitor)
@@ -118,8 +149,33 @@ bool decode(std::span<const BYTE> bytes, State& state) {
     s.tasks.resize(count);
     for (auto& task : s.tasks)
         if (!flag(task.done) || !text(task.text, maxChars)) return false;
-    if (version == fileVersion &&
+    if (version != legacyVersion &&
         (!text(s.city, maxCity) || !get(s.latitude) || !get(s.longitude))) return false;
+    if (version >= musicVersion) {
+        if (!flag(s.musicOnline)) return false;
+        if (version >= tintVersion) {
+            uint8_t value;
+            if (!get(value)) return false;
+            s.taskTint = value;
+        }
+        if (version >= fileVersion) {
+            for (Kind kind : adjustable) if (!flag(s.doubleWidth[int(kind)])) return false;
+            if (!get(count) || count > maxDates) return false;
+            s.dates.resize(count);
+            for (auto& date : s.dates) {
+                uint16_t year;
+                uint8_t month,day;
+                if (!get(year) || !get(month) || !get(day) || !text(date.title,maxDateTitle)) return false;
+                date.year = year; date.month = month; date.day = day;
+            }
+        }
+    } else {
+        // An upgrade must not undo "hide all" or opt a user into networking.
+        const bool anyVisible = std::any_of(s.slots.begin(), s.slots.begin() + slots,
+                                            [](const Slot& slot){return slot.visible;});
+        for (size_t i = slots; i < s.slots.size(); ++i) s.slots[i].visible = anyVisible;
+        s.musicOnline = false;
+    }
     if (!get(hash) || !bytes.empty() || hash != expected || !valid(s)) return false;
     state = std::move(s);
     return true;
@@ -157,33 +213,29 @@ bool commit(const fs::path& dest, const Bytes& bytes) {
 }
 
 constexpr int editId = 100, counterId = 101;
-struct Editor {
+struct CityEditor {
     std::wstring& value;
-    bool city;
     HFONT font{};
-    size_t limit() const { return city ? maxCity : maxChars; }
-    ~Editor() { if (font) DeleteObject(font); }
+    ~CityEditor() { if (font) DeleteObject(font); }
 };
 
-std::wstring_view getInput(HWND dlg, wchar_t (&buffer)[maxChars+1]) {
-    auto n = GetDlgItemTextW(dlg, editId, buffer, int(maxChars+1));
+std::wstring_view getInput(HWND dlg, wchar_t (&buffer)[maxCity+1]) {
+    auto n = GetDlgItemTextW(dlg, editId, buffer, int(maxCity+1));
     return trimmed({buffer, n});
 }
 void updateButtons(HWND dlg) {
-    auto e = reinterpret_cast<Editor*>(GetWindowLongPtrW(dlg, DWLP_USER));
-    wchar_t value[maxChars+1], count[32];
+    wchar_t value[maxCity+1], count[32];
     auto s = getInput(dlg, value);
     const int length = GetWindowTextLengthW(GetDlgItem(dlg, editId));
-    EnableWindow(GetDlgItem(dlg, IDOK), length <= int(e->limit()) && validLine(s, e->limit()));
-    swprintf_s(count, L"%d / %d", length, int(e->limit()));
+    EnableWindow(GetDlgItem(dlg, IDOK), length <= int(maxCity) && validLine(s, maxCity));
+    swprintf_s(count, L"%d / %d", length, int(maxCity));
     SetDlgItemTextW(dlg, counterId, count);
 }
 INT_PTR CALLBACK editorProc(HWND dlg, UINT message, WPARAM wp, LPARAM lp) {
     if (message == WM_INITDIALOG) {
-        auto e = reinterpret_cast<Editor*>(lp);
+        auto e = reinterpret_cast<CityEditor*>(lp);
         SetWindowLongPtrW(dlg, DWLP_USER, lp);
-        bool adding = e->value.empty();
-        SetWindowTextW(dlg, e->city ? L"设置天气城市" : adding ? L"添加待办" : L"编辑待办");
+        SetWindowTextW(dlg, L"设置天气城市");
         HWND owner = GetWindow(dlg, GW_OWNER);
         MONITORINFO mi{};
         mi.cbSize = sizeof mi;
@@ -192,8 +244,7 @@ INT_PTR CALLBACK editorProc(HWND dlg, UINT message, WPARAM wp, LPARAM lp) {
         if (!owner || !GetWindowRect(owner, &anchor)) anchor = mi.rcWork;
         const auto dpi = GetDpiForWindow(dlg);
         auto px = [dpi](int v) { return MulDiv(v, int(dpi), 96); };
-        const int extra = e->city ? 28 : 0;
-        RECT box{0, 0, px(386), px(154 + extra)};
+        RECT box{0, 0, px(386), px(182)};
         AdjustWindowRectExForDpi(&box, DWORD(GetWindowLongPtrW(dlg, GWL_STYLE)), FALSE,
                                   DWORD(GetWindowLongPtrW(dlg, GWL_EXSTYLE)), dpi);
         LONG w = box.right - box.left, h = box.bottom - box.top;
@@ -209,19 +260,17 @@ INT_PTR CALLBACK editorProc(HWND dlg, UINT message, WPARAM wp, LPARAM lp) {
             SendMessageW(ctl, WM_SETFONT, reinterpret_cast<WPARAM>(e->font), TRUE);
             return ctl;
         };
-        child(L"STATIC", e->city ? L"城市名称" : L"待办内容", SS_LEFT, -1, 20, 17, 210, 24);
+        child(L"STATIC", L"城市名称", SS_LEFT, -1, 20, 17, 210, 24);
         child(L"STATIC", L"", SS_RIGHT, counterId, 260, 17, 106, 24);
         auto edit = child(L"EDIT", L"", ES_AUTOHSCROLL | WS_TABSTOP, editId, 20, 46, 346, 32);
-        if (e->city) child(L"STATIC", L"确认后将向 Open-Meteo 查询此城市的天气。",
-                           SS_LEFT, -1, 20, 89, 346, 32);
-        auto ok = child(L"BUTTON", e->city ? L"确定" : adding ? L"添加" : L"保存", WS_TABSTOP | BS_DEFPUSHBUTTON,
-                        IDOK, 188, 103 + extra, 84, 32);
-        auto cancel = child(L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, 282, 103 + extra, 84, 32);
+        child(L"STATIC", L"确认后将向 Open-Meteo 查询此城市的天气。", SS_LEFT, -1, 20, 89, 346, 32);
+        auto ok = child(L"BUTTON", L"确定", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, 188, 131, 84, 32);
+        auto cancel = child(L"BUTTON", L"取消", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, 282, 131, 84, 32);
         if (!edit || !ok || !cancel) { EndDialog(dlg, IDCANCEL); return TRUE; }
         SendMessageW(dlg, DM_SETDEFID, IDOK, 0);
-        SendMessageW(edit, EM_SETLIMITTEXT, e->limit(), 0);
+        SendMessageW(edit, EM_SETLIMITTEXT, maxCity, 0);
         SendMessageW(edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(px(6), px(6)));
-        PCWSTR cue = e->city ? L"例如 上海、杭州或 New York" : L"输入一件要做的事";
+        PCWSTR cue = L"例如 上海、杭州或 New York";
         SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
         SetWindowTextW(edit, e->value.c_str());
         updateButtons(dlg);
@@ -236,10 +285,10 @@ INT_PTR CALLBACK editorProc(HWND dlg, UINT message, WPARAM wp, LPARAM lp) {
         if (HIWORD(wp) == EN_CHANGE) updateButtons(dlg);
         return TRUE;
     case IDOK: {
-        wchar_t value[maxChars+1];
+        wchar_t value[maxCity+1];
         auto s = getInput(dlg, value);
-        auto e = reinterpret_cast<Editor*>(GetWindowLongPtrW(dlg, DWLP_USER));
-        if (GetWindowTextLengthW(GetDlgItem(dlg, editId)) <= int(e->limit()) && validLine(s, e->limit())) {
+        auto e = reinterpret_cast<CityEditor*>(GetWindowLongPtrW(dlg, DWLP_USER));
+        if (GetWindowTextLengthW(GetDlgItem(dlg, editId)) <= int(maxCity) && validLine(s, maxCity)) {
             e->value.assign(s);
             EndDialog(dlg, IDOK);
         }
@@ -270,16 +319,14 @@ bool saveState(const fs::path& dir, const State& state) {
     if (!previous && !readState(dir / recovery, old)) commit(dir / recovery, payload);
     return true;
 }
-static bool editLine(HWND owner, std::wstring& text, bool city) {
+bool editCity(HWND owner, std::wstring& text) {
     // Empty template: child controls are sized in physical pixels at dialog DPI.
     struct alignas(4) Template { DLGTEMPLATE dlg; WORD menu, cls, title; } form{};
     form.dlg.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
     form.dlg.cx = 215;
     form.dlg.cy = 81;
-    Editor e{text, city};
+    CityEditor e{text};
     return DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &form.dlg, owner,
                                   editorProc, reinterpret_cast<LPARAM>(&e)) == IDOK;
 }
-bool editTask(HWND owner, std::wstring& text) { return editLine(owner, text, false); }
-bool editCity(HWND owner, std::wstring& text) { return editLine(owner, text, true); }
 } // namespace widgets

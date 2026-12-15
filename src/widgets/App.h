@@ -5,6 +5,7 @@
 #include "Storage.h"
 #include "WidgetArt.h"
 #include "Weather.h"
+#include "Music.h"
 #include <shellapi.h>
 #include <chrono>
 #include <map>
@@ -15,17 +16,21 @@ namespace widgets {
 using namespace std::chrono;
 namespace fs=std::filesystem;
 constexpr UINT changed=WM_APP+12;
-constexpr UINT_PTR tick=1, refresh=2, settle=3, watchdog=4, forecastTimer=5;
+constexpr UINT_PTR tick=1, refresh=2, settle=3, watchdog=4, forecastTimer=5, musicTimer=6;
+constexpr UINT musicChanged=WM_APP+13;
+constexpr UINT endEntry=WM_APP+14;
+constexpr UINT_PTR caretTimer=7;
 constexpr UINT stackFlags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE;
 enum Command:int {
-    AddItem=95,EditItem,RemoveItem,ToggleDisplay,Focus,OpenSettings=100,
+    OpenMaterial=94,AddItem=95,EditItem,RemoveItem,ToggleDisplay,Focus,OpenSettings=100,
     ShowCard=200,Show=203,ToggleAll=204,Reset,Lock,Refresh,
-    ShowWeather=208,ChooseCity,ClearCity,UpdateWeather,WeatherInfo,Ink=300,Size=400
+    ShowWeather=208,ChooseCity,ClearCity,UpdateWeather,WeatherInfo,
+    ShowMusic=213,MusicOptions,MusicOnline,TaskTint=216,Ink=300,Size=400
 };
-constexpr int showCommand(int id){return id==3?ShowWeather:ShowCard+id;}
+constexpr int showCommand(int id){return id==4?ShowMusic:id==3?ShowWeather:ShowCard+id;}
 constexpr wchar_t windowClass[]=L"LumaWidgets.Card";
-constexpr const wchar_t* names[]={L"LumaWidgets.Clock",L"LumaWidgets.Calendar",L"LumaWidgets.Tasks",L"LumaWidgets.Weather"};
-constexpr const wchar_t* labels[]={L"时钟",L"日历",L"提醒事项",L"天气"};
+constexpr const wchar_t* names[]={L"LumaWidgets.Clock",L"LumaWidgets.Calendar",L"LumaWidgets.Tasks",L"LumaWidgets.Weather",L"LumaWidgets.Music"};
+constexpr const wchar_t* labels[]={L"时钟",L"日历",L"提醒事项",L"天气",L"网易云音乐"};
 struct App;
 struct Card {
     App* app{};
@@ -46,9 +51,17 @@ struct Card {
     HWND previousForeground{},returnFocus{};
     steady_clock::time_point last{};
     int wheel=0;
+    HWND edit{};
+    HFONT editFont{};
+    bool composing=false;
+    void beginEntry(int index,HWND owner);
+    void layoutEntry();
+    void readEntry();
+    void finishEntry(bool accept,bool restore=true);
+    static LRESULT CALLBACK editProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
     void locate(HMONITOR m);
     void moveTo(POINT p);
-    void place();
+    void place(bool resizing=false);
     void draw();
     void closeGesture(bool commit);
     void pointer(POINT local);
@@ -74,6 +87,7 @@ struct App {
     std::function<void()> preferencesChanged;
     std::array<Card,cardCount> cards;
     WeatherController weather;
+    MusicController music;
     std::map<HMONITOR,std::unique_ptr<luma::Backdrop>> backgrounds;
     UINT taskbar=RegisterWindowMessageW(L"TaskbarCreated");
     bool test=false,preview=false,awake=false,modal=false,locked=false,raised=false;
@@ -84,8 +98,9 @@ struct App {
     HWND root()const{return cards[0].hwnd;}
     void preferences();
     void resetGraphics(luma::Renderer& renderer);
-    void refreshAll(bool reload);
+    void refreshAll(bool reload,int resizing=-1);
     void setZoom(int percent);
+    void setWide(Kind kind,bool wideCard);
     void clock();
     void save();
     void notifyPreferences() const {if(preferencesChanged)preferencesChanged();}

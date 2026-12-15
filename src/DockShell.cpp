@@ -43,6 +43,7 @@ using Bytes = std::vector<BYTE>;
 constexpr DWORD version1 = 0x0144444c; // LDD + format version 1
 constexpr DWORD version2 = 0x0244444c; // Adds wallpaper mode before the checksum.
 constexpr DWORD version3 = 0x0344444c; // Adds hidden flag, icon scale, theme and accent.
+constexpr DWORD version4 = 0x0444444c; // Adds a custom glass percentage after the v3 fields.
 constexpr DWORD maxBytes = 5 * 1024 * 1024;
 DWORD checksum(std::span<const BYTE> bytes) {
     DWORD hash = 2166136261u;
@@ -52,6 +53,8 @@ DWORD checksum(std::span<const BYTE> bytes) {
 
 bool sane(const Config& cfg) {
     return cfg.size >= 0 && cfg.size <= 2 && cfg.material >= 0 && cfg.material <= 2 &&
+        (cfg.customGlass == -1 || (cfg.customGlass > 0 && cfg.customGlass < 100 &&
+            cfg.customGlass != 50 && cfg.material == luma::nearestGlassPreset(cfg.customGlass))) &&
         cfg.wallpaperMode >= 0 && cfg.wallpaperMode <= 2 &&
         (cfg.iconScale == 0 || (cfg.iconScale >= 70 && cfg.iconScale <= 140)) &&
         cfg.theme >= 0 && cfg.theme <= 2 && cfg.accent >= 0 && cfg.accent <= 7 &&
@@ -72,7 +75,8 @@ Bytes encode(const Config& cfg) {
         bytes.insert(bytes.end(), first, first + s.size() * sizeof(wchar_t));
     };
     // Preserve older formats, including recovery copies, when no new fields are needed.
-    const DWORD version = (cfg.hidden || cfg.iconScale || cfg.theme || cfg.accent) ? version3 :
+    const DWORD version = cfg.customGlass >= 0 ? version4 :
+                          (cfg.hidden || cfg.iconScale || cfg.theme || cfg.accent) ? version3 :
                           cfg.wallpaperMode ? version2 : version1;
     put(version);
     put(cfg.size);
@@ -83,12 +87,13 @@ Bytes encode(const Config& cfg) {
     put(DWORD(cfg.paths.size()));
     for (auto& s : cfg.paths) putText(s);
     if (version != version1) put(cfg.wallpaperMode);
-    if (version == version3) {
+    if (version >= version3) {
         put(std::uint32_t(cfg.hidden));
         put(cfg.iconScale);
         put(cfg.theme);
         put(cfg.accent);
     }
+    if (version == version4) put(cfg.customGlass);
     put(checksum(bytes));
     return bytes;
 }
@@ -111,19 +116,20 @@ bool decode(std::span<const BYTE> bytes, Config& cfg) {
     const auto expected = checksum(bytes.first(bytes.size() - sizeof(DWORD)));
     DWORD version, count, hash;
     Config parsed;
-    if (!get(version) || (version != version1 && version != version2 && version != version3) ||
+    if (!get(version) || (version != version1 && version != version2 && version != version3 && version != version4) ||
         !get(parsed.size) || !get(parsed.material) ||
         !get(parsed.x) || !get(parsed.y) || !getText(parsed.monitor) ||
         !get(count) || count > maxItems) return false;
     parsed.paths.resize(count);
     for (auto& s : parsed.paths) if (!getText(s)) return false;
     if (version != version1 && !get(parsed.wallpaperMode)) return false;
-    if (version == version3) {
+    if (version >= version3) {
         std::uint32_t hidden;
         if (!get(hidden) || hidden > 1 || !get(parsed.iconScale) ||
             !get(parsed.theme) || !get(parsed.accent)) return false;
         parsed.hidden = hidden != 0;
     }
+    if (version == version4 && (!get(parsed.customGlass) || parsed.customGlass < 0)) return false;
     if (!get(hash) || !bytes.empty() || expected != hash || !sane(parsed)) return false;
     cfg = std::move(parsed);
     return true;

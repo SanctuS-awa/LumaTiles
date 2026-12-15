@@ -21,7 +21,9 @@ void Card::locate(HMONITOR m){
     monitor=m;
     UINT x=96,y=96;
     GetDpiForMonitor(m,MDT_EFFECTIVE_DPI,&x,&y);
-    layout=measure(info.rcWork,x,app->state.zoom,id);
+    layout=measure(info.rcWork,x,app->state,view.kind);
+    view.wideCard=app->state.isWide(view.kind);
+    shape={float(view.wideCard?wide:side),float(side),27,true};
     pose.scale=layout.scale;
     pose.x=layout.width()*.5f;pose.y=layout.height()*.5f;
 }
@@ -29,34 +31,33 @@ void Card::moveTo(POINT p){
     pos=layout.limit(p);
     SetWindowPos(hwnd,nullptr,pos.x-layout.pad,pos.y-layout.pad,layout.width(),layout.height(),
                 SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOCOPYBITS);
+    if(edit)layoutEntry();
     dirty=true;
 }
-void Card::place(){
-    const auto& slot=app->state.slots[id];
+void Card::place(bool resizing){
+    auto& slots=app->state.slots;
+    auto& slot=slots[id];
+    const auto previous=layout.rect(pos);
+    const auto previousMonitor=monitor;
     locate(resolve(slot.monitor));
     POINT p=layout.position(id,slot);
-    if(id==3 && !slot.placed){
-        // A floating Dock may already occupy the third row. Never move an
-        // existing card or a user-placed weather widget to make space.
-        RECT dock{};
-        GetWindowRect(app->dock,&dock);
-        auto free=[&](POINT at){
-            RECT r=layout.rect(at),overlap{};
-            if(IntersectRect(&overlap,&r,&dock))return false;
-            for(int i=0;i<id;++i)if(app->state.slots[i].visible){
-                const Card& c=app->cards[i];
-                RECT other=c.layout.rect(c.pos);
-                if(IntersectRect(&overlap,&r,&other))return false;
-            }
-            return true;
-        };
-        if(!free(p)){
-            const LONG left=p.x-layout.w-px(gap*layout.scale);
-            for(int row=0;row<3;++row){
-                auto q=layout.limit({left,layout.work.top+px(24*layout.scale)+row*px((side+gap)*layout.scale)});
-                if(free(q)){p=q;break;}
-            }
+    const bool anchor=resizing&&slot.placed&&monitor==previousMonitor&&
+                      (slot.monitor.empty()||slot.monitor==info.szDevice);
+    if(anchor){
+        // A card against an edge expands away from it. Avoid shifting a
+        // carefully aligned row by normalizing its old width a second time.
+        p=layout.limit({slot.x>.5?previous.right-layout.w:previous.left,previous.top});
+    }
+    if(!slot.placed||anchor){
+        std::array<RECT,cardCount> occupied{};
+        for(const auto& c:app->cards){
+            if(c.id==id||c.monitor!=monitor||!slots[c.id].visible)continue;
+            if(slots[c.id].placed||(!slot.placed&&c.id<id))occupied[c.id]=c.layout.rect(c.pos);
         }
+        RECT dock{};
+        if(IsWindowVisible(app->dock))GetWindowRect(app->dock,&dock);
+        p=layout.available(p,occupied,dock);
+        if(anchor)layout.remember(p,slot,info.szDevice);
     }
     moveTo(p);
 }
@@ -66,6 +67,14 @@ void Card::draw(){
     float dt=std::clamp(duration<float>(start-last).count(),.0001f,moving?.045f:.009f);
     last=start;
     moving=pose.motion.tick(dt,app->glass.response,held,over||held,false,app->reduced);
+    if(!view.effects.empty()){
+        auto now=GetTickCount64();
+        std::erase_if(view.effects,[&](TaskEffect& effect){
+            effect.progress=float(now-effect.start)/640.f;
+            return app->reduced||effect.progress>=1.f;
+        });
+        moving|=!view.effects.empty();
+    }
     gpu->resize(layout.width(),layout.height());
     auto* bg=app->sharedWallpaper(monitor);
     if(!bg){
@@ -91,7 +100,40 @@ void Card::draw(){
     view.pressure=f.pressure;
     paint(*gpu,state,view,f.w/shape.width,pose.x,pose.y);
     gpu->present();
-    if(app->test)SetPropW(hwnd,L"GlassPreset",HANDLE(INT_PTR(app->glass.preset+1)));
+    if(app->test){
+        SetPropW(hwnd,L"GlassPreset",HANDLE(INT_PTR(app->glass.preset+1)));
+        SetPropW(hwnd,L"GlassPercent",HANDLE(INT_PTR(app->glass.glassPercent()+1)));
+    }
+    if(view.kind==Kind::Calendar&&app->test){
+        if(view.hovered<None)SetPropW(hwnd,L"DateHover",HANDLE(INT_PTR(None-view.hovered)));
+        else RemovePropW(hwnd,L"DateHover");
+    }
+    if(view.kind==Kind::Tasks && app->test){
+        if(view.effects.empty())RemovePropW(hwnd,L"TaskEffect");
+        else SetPropW(hwnd,L"TaskEffect",HANDLE(INT_PTR(1+view.effects.back().progress*1000)));
+        if(edit)SetPropW(hwnd,L"TaskEntryLength",HANDLE(INT_PTR(view.entry.text.size()+1)));
+        else RemovePropW(hwnd,L"TaskEntryLength");
+    }
+    if(view.kind==Kind::Music && app->test){
+        const auto& v=view.music;
+        const auto& t=v.track;
+        auto sample=[&](PCWSTR name,INT_PTR value){
+            if(value)SetPropW(hwnd,name,HANDLE(value));else RemovePropW(hwnd,name);
+        };
+        sample(L"MusicConnected",t.connected);
+        sample(L"MusicPlaying",t.playing);
+        sample(L"MusicBuffering",t.buffering);
+        sample(L"MusicPosition",t.positionMs+1);
+        sample(L"MusicDuration",v.durationMs);
+        sample(L"MusicMeter",INT_PTR(t.levels.back()*1000.f));
+        sample(L"MusicLyricHover",view.hovered==MusicLyrics);
+        sample(L"MusicLine",v.current+1);
+        sample(L"MusicCover",t.cover?1:0);
+        sample(L"MusicEstimated",t.estimated);
+        sample(L"MusicTimed",v.lyrics&&std::any_of(v.lyrics->begin(),v.lyrics->end(),
+                          [](const auto& row){return !row.words.empty();}));
+        sample(L"MusicLyricsReady",v.lyrics&&!v.lyrics->empty());
+    }
     if(id==3){
         const auto& v=view.weather;
         if(app->test){
@@ -135,7 +177,9 @@ void Card::pointer(POINT p){
         if(dest.x!=pos.x||dest.y!=pos.y)moveTo(dest);
         p=screen;ScreenToClient(hwnd,&p);
     }
-    if(!over){
+    // The isolated music probe supplies its own matching move/leave events.
+    if(!over&&!(view.kind==Kind::Music&&app->music.synthetic)&&
+       !(app->test&&app->preview&&view.kind==Kind::Calendar)){
         TRACKMOUSEEVENT tracking{sizeof(tracking),TME_LEAVE,hwnd,0};
         TrackMouseEvent(&tracking);
     }
@@ -161,6 +205,7 @@ void Card::closeGesture(bool commit){
 }
 void Card::page(int amount){
     if(id==1){
+        if(view.hovered<None)view.hovered=None;
         view.monthDelta=std::clamp(view.monthDelta+amount,-1200,1200);
         if(app->test)SetPropW(hwnd,L"MonthOffset",HANDLE(INT_PTR(view.monthDelta)));
     }else if(id==2){
@@ -170,7 +215,9 @@ void Card::page(int amount){
     dirty=true;
 }
 void Card::activate(int action){
+    if(view.kind==Kind::Music){app->music.action(*app,action,hwnd);return;}
     if(action==Add)command(AddItem);
+    else if(action==TaskSave||action==TaskCancel)finishEntry(action==TaskSave);
     else if(action==ToggleClock)command(ToggleDisplay);
     else if(action==WeatherCity)command(ChooseCity);
     else if(action==Today)page(-view.monthDelta);
@@ -178,6 +225,8 @@ void Card::activate(int action){
     else if(action==Next)page(1);
     else if(action>=0 && action<int(app->state.tasks.size())){
         auto& task=app->state.tasks[action];task.done=!task.done;
+        std::erase_if(view.effects,[&](auto& e){return e.id==action;});
+        if(!app->reduced)view.effects.push_back({action,GetTickCount64(),0});
         app->save();dirty=true;
     }
 }
@@ -193,7 +242,13 @@ void Card::keyboard(WPARAM v){
     const int step=(v==VK_LEFT||v==VK_UP||(v==VK_TAB&&GetKeyState(VK_SHIFT)<0))?-1:
                    (v==VK_RIGHT||v==VK_DOWN||v==VK_TAB)?1:0;
     if(!step)return;
-    if(id==1){
+    if(view.kind==Kind::Music){
+        const auto& t=view.music.track;
+        auto enabled=[&](int action){
+            return action==MusicLyrics||(action==MusicPlay?t.canToggle:action==MusicPrev?t.canPrev:t.canNext);
+        };
+        do {view.focus=MusicPrev+(view.focus-MusicPrev+step+4)%4;}while(!enabled(view.focus));
+    }else if(id==1){
         int n=view.focus==Previous?0:view.focus==Today?1:2;
         view.focus=std::array<int,3>{Previous,Today,Next}[(n+step+3)%3];
     }else if(id==2){
@@ -219,7 +274,9 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
     case WM_SETCURSOR:
         if(LOWORD(lp)==HTCLIENT){
             GetCursorPos(&p);ScreenToClient(hwnd,&p);
-            auto cursor=dragged?IDC_SIZEALL:target(p)!=None?IDC_HAND:a.state.locked?IDC_ARROW:IDC_SIZEALL;
+            const int action=target(p);
+            auto cursor=dragged?IDC_SIZEALL:action==MusicLyrics||action<None?IDC_ARROW:
+                        action!=None?IDC_HAND:a.state.locked?IDC_ARROW:IDC_SIZEALL;
             SetCursor(LoadCursorW(nullptr,cursor));return TRUE;
         }
         break;
@@ -227,6 +284,7 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
     case WM_MOUSELEAVE:over=false;view.hovered=None;dirty=true;return 0;
     case WM_LBUTTONDOWN:
         if(!held && !a.modal && inside(p)){
+            if(edit && target(p)==None){SetFocus(edit);return 0;}
             pointer(p);
             grab=p;ClientToScreen(hwnd,&grab);
             gripX=(grab.x-pos.x)/layout.scale;gripY=(grab.y-pos.y)/layout.scale;
@@ -247,9 +305,11 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_RBUTTONUP:{
+        if(edit)return 0;
         if(held){closeGesture(false);return 0;}
         const int task=target(p);ClientToScreen(hwnd,&p);menu(p,task);return 0;}
     case WM_MOUSEWHEEL:
+        if(edit)return 0;
         if(!a.modal&&!held){
             wheel+=GET_WHEEL_DELTA_WPARAM(wp);
             if(std::abs(wheel)>=WHEEL_DELTA){page(-wheel/WHEEL_DELTA);wheel%=WHEEL_DELTA;}
@@ -261,9 +321,18 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
         if(!keyMode)break;
         if(!(lp&(1LL<<30)))keyboard(wp);
         return 0;
-    case WM_COMMAND:if(!a.modal)command(LOWORD(wp));return 0;
+    case WM_COMMAND:
+        if(edit&&HWND(lp)==edit){if(HIWORD(wp)==EN_CHANGE)readEntry();return 0;}
+        if(!a.modal)command(LOWORD(wp));return 0;
+    case endEntry:
+        if(edit&&HWND(lp)==edit){
+            if(wp==2){if(GetFocus()!=edit)finishEntry(true,false);}
+            else finishEntry(wp==1);
+        }
+        return 0;
     case WM_CLOSE:if(!a.modal)command(showCommand(id));return 0;
     case changed:a.restoreDesktop();return 0;
+    case musicChanged:if(id==0)a.music.poll(a);return 0;
     case WM_SETTINGCHANGE:
         // The shared Dock host handles wallpaper and appearance separately.
         if(wp!=SPI_SETWORKAREA)break;
@@ -275,6 +344,11 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
         if(wp==PBT_APMRESUMEAUTOMATIC||wp==PBT_APMRESUMESUSPEND)SetTimer(a.root(),refresh,350,nullptr);
         break;
     case WM_TIMER:
+        if(wp==caretTimer&&edit){
+            view.entry.caret=!view.entry.caret;
+            dirty=true;
+        }
+        if(wp==musicTimer&&id==0)a.music.poll(a);
         if(wp==forecastTimer && !a.modal)a.weather.poll(a);
         if(wp==tick)a.clock();
         if(wp==refresh&&!a.modal && std::none_of(a.cards.begin(),a.cards.end(),[](auto& c){return c.held;})){

@@ -8,4 +8,4 @@ if not defined VSCMD_VER exit /b 1
 cmake -S . -B integrated -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release || exit /b 1
 cmake --build integrated -j 8 || exit /b 1
 ctest --test-dir integrated --output-on-failure || exit /b 1
-cmake --install integrated --prefix artifacts\LumaTiles-v0.3.0-win-x64 || exit /b 1
+cmake --install integrated --prefix artifacts\LumaTiles-v0.1.0-win-x64 || exit /b 1

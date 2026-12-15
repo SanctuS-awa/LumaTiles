@@ -100,16 +100,27 @@ void App::arranged(){
 }
 void App::changed(){
     ++revision;
-    settings.applyPreset(config.material);
     work.write(config);
     panel.sync();
     dirty=true;
 }
 void App::selectMaterial(int index){
     if(index<0 || index>2)return;
-    config.material=index;
-    changed();
-    for(auto& card:desk.cards)card.dirty=true;
+    setGlassPercent(luma::glassAnchor(index),true);
+}
+void App::setGlassPercent(int percent,bool commit){
+    percent=std::clamp(percent,0,100);
+    // Desk references this same Settings instance. Preview never mutates
+    // the saved Config, even if an unrelated setting is committed mid-drag.
+    if(settings.glassPercent()!=percent){
+        settings.applyGlassPercent(percent);
+        dirty=true;
+        for(auto& card:desk.cards)card.dirty=true;
+    }
+    if(commit){
+        config.setGlassPercent(percent);
+        changed();
+    }
 }
 
 // Keep fullscreen detection for the widgets, without listening for mouse
@@ -295,7 +306,10 @@ void App::paint(){
     }
     visual->draw(*gpu,o);
     gpu->present();
-    if(desk.test)SetPropW(window,L"GlassPreset",HANDLE(INT_PTR(settings.preset+1)));
+    if(desk.test){
+        SetPropW(window,L"GlassPreset",HANDLE(INT_PTR(settings.preset+1)));
+        SetPropW(window,L"GlassPercent",HANDLE(INT_PTR(settings.glassPercent()+1)));
+    }
     if(stats&&!dirty&&!animating)SetTimer(window,102,1200,nullptr);
 }
 void App::writeStats(const wchar_t* name){
@@ -364,15 +378,19 @@ int App::run(){
     int argc=0;
     auto args=CommandLineToArgvW(GetCommandLineW(),&argc);
     folder=dataFolder();
-    bool widgetTest=false,widgetPreview=false,openPanel=false;
+    bool widgetTest=false,widgetPreview=false,openPanel=false,musicTest=false,musicLive=false,quitExisting=false;
     for(int i=1;i<argc;i++){
         std::wstring arg=args[i];
         if(arg.starts_with(L"--data-dir=")){folder=arg.substr(11);isolated=true;}
         else if(arg==L"--data-dir"&&i+1<argc){folder=args[++i];isolated=true;}
         else if(arg==L"--stats")stats=true;
         else if(arg==L"--settings")openPanel=true;
+        else if(arg==L"--quit")quitExisting=true;
         else if(arg==L"--test")widgetTest=true;
         else if(arg==L"--preview")widgetPreview=true;
+        else if(arg==L"--music-test")musicTest=true;
+        else if(arg==L"--music-live")musicLive=true;
+        else if(arg==L"--enable-online-lyrics")desk.music.enableOnline=true;
         else if(arg==L"--defer-weather")desk.weather.deferRefresh=true;
     }
     LocalFree(args);
@@ -389,6 +407,10 @@ int App::run(){
         HWND existing{};
         while((existing=FindWindowExW(nullptr,existing,L"LumaDock.Window",nullptr))!=nullptr)
             if(GetPropW(existing,identity.c_str())){
+                if(quitExisting){
+                    if(!IsWindowEnabled(existing))return 2;
+                    return PostMessageW(existing,WM_CLOSE,0,0)?0:2;
+                }
                 DWORD pid{};
                 if(GetWindowThreadProcessId(existing,&pid)&&pid)AllowSetForegroundWindow(pid);
                 PostMessageW(existing,wake,openPanel,0);
@@ -396,9 +418,10 @@ int App::run(){
             }
         return 0;
     }
+    if(quitExisting)return 0;
     load(folder,config);
     if(config.paths.size()>MaxPins)config.paths.resize(MaxPins);
-    settings.applyPreset(config.material);
+    settings.applyGlassPercent(config.glassPercent());
     entries.resize(count());
     for(int i=0;i<count();i++)entries[i].x.x=float(i);
     preferences();
@@ -438,6 +461,8 @@ int App::run(){
     desk.warn=[this](const wchar_t* text){notify(text);};
     desk.preferencesChanged=[this]{panel.sync();};
     try{
+        desk.music.synthetic=isolated&&widgetTest&&musicTest;
+        desk.music.liveTest=isolated&&widgetTest&&musicLive&&!musicTest;
         desk.mount(window,folder,*gpu,isolated&&widgetTest,isolated&&widgetTest&&widgetPreview);
     }catch(...){
         desk.stop();

@@ -3,7 +3,7 @@
 #include <span>
 
 namespace dock {
-// At most five glass windows, one bit per input slot. A set bit means that
+// One bit per input slot, covering the Dock and all widgets. A set bit means that
 // some glass may still be visible. Call on the per-monitor-aware UI thread.
 unsigned visibleGlass(std::span<const HWND> windows) noexcept;
 }

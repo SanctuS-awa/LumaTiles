@@ -1,6 +1,7 @@
 #include "Dock.h"
 #include "ControlGlass.h"
 #include "SettingsArt.h"
+#include "widgets/TaskTint.h"
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
@@ -28,6 +29,28 @@ void fill(HDC dc,RECT box,COLORREF color){
     SetDCBrushColor(dc,color);
     FillRect(dc,&box,HBRUSH(GetStockObject(DC_BRUSH)));
 }
+// Two cubic segments per corner approximate the x³+y³=1 profile used by
+// Surface.cpp. The first and last controls lie along the adjoining straight
+// edges, so curvature starts and ends at zero. Small controls remain circular.
+void continuousBox(Gdiplus::GraphicsPath& path,RECT r,int radius){
+    using Gdiplus::PointF;
+    const float left=float(r.left),top=float(r.top),right=float(r.right-1),bottom=float(r.bottom-1);
+    const float reach=std::min({1.42f*radius,(right-left)*.5f,(bottom-top)*.5f});
+    auto corner=[&](float x,float y,float dx,float dy){
+        auto point=[&](float u,float v){
+            return PointF(x+reach*(dx*u-dy*v),y+reach*(dy*u+dx*v));
+        };
+        constexpr float a=.273f,b=.793700526f; // diagonal coordinate = cbrt(1/2)
+        const auto mid=point(b,1-b);
+        path.AddBezier(point(0,0),point(a,0),point(2*b-1,0),mid);
+        path.AddBezier(mid,point(1,2-2*b),point(1,1-a),point(1,1));
+    };
+    corner(right-reach,top,1,0);
+    corner(right,bottom-reach,0,1);
+    corner(left+reach,bottom,-1,0);
+    corner(left,top+reach,0,-1);
+    path.CloseFigure();
+}
 void roundBox(HDC dc,RECT r,int radius,COLORREF color,COLORREF outline=CLR_INVALID,
               std::vector<uint32_t>* pixels=nullptr,unsigned alpha=255){
     using namespace Gdiplus;
@@ -37,11 +60,14 @@ void roundBox(HDC dc,RECT r,int radius,COLORREF color,COLORREF outline=CLR_INVAL
     Graphics g(dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     GraphicsPath path;
-    path.AddArc(x,y,d,d,180,90);
-    path.AddArc(x+w-d,y,d,d,270,90);
-    path.AddArc(x+w-d,y+h-d,d,d,0,90);
-    path.AddArc(x,y+h-d,d,d,90,90);
-    path.CloseFigure();
+    if(d*4<=std::min(w,h)*3)continuousBox(path,r,radius);
+    else{
+        path.AddArc(x,y,d,d,180,90);
+        path.AddArc(x+w-d,y,d,d,270,90);
+        path.AddArc(x+w-d,y+h-d,d,d,0,90);
+        path.AddArc(x,y+h-d,d,d,90,90);
+        path.CloseFigure();
+    }
     auto rgb=[](COLORREF c){return Color(GetRValue(c),GetGValue(c),GetBValue(c));};
     if(pixels){
         Bitmap img(w+1,h+1,(w+1)*4,PixelFormat32bppRGB,reinterpret_cast<BYTE*>(pixels->data()));
@@ -77,6 +103,9 @@ void SettingsWindow::resetGraphics(){
 }
 void SettingsWindow::release(){
     resetGraphics();
+    if(smallIcon.image)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,0);
+    smallIcon.image.reset();
+    logo.image.reset();
     for(auto& f:{body,heading,smallFont,captionFont,glyph,titleFont,brand,digits,symbol})if(f)DeleteObject(f);
     body=heading=smallFont=captionFont=glyph=titleFont=brand=digits=symbol=nullptr;
     if(listBrush)DeleteObject(listBrush);
@@ -93,6 +122,17 @@ void SettingsWindow::appearance(){
         if(Gdiplus::GdiplusStartup(&token,&options,nullptr)!=Gdiplus::Ok)
             throw std::runtime_error("settings renderer");
     }
+    // The sidebar follows the panel's own zoom; the shell follows monitor DPI.
+    auto loadIcon=[&](ScaledIcon& slot,int pixels,bool windowIcon){
+        if(slot.image&&slot.pixels==pixels)return;
+        HICON icon{};
+        if(FAILED(LoadIconWithScaleDown(app.instance,MAKEINTRESOURCEW(101),pixels,pixels,&icon)))return;
+        if(windowIcon)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,LPARAM(icon));
+        slot.image.reset(icon);
+        slot.pixels=pixels;
+    };
+    loadIcon(logo,px(41),false);
+    loadIcon(smallIcon,GetSystemMetricsForDpi(SM_CXSMICON,GetDpiForWindow(hwnd)),true);
     DWORD light=1,count=sizeof(light);
     RegGetValueW(HKEY_CURRENT_USER,L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
         L"AppsUseLightTheme",RRF_RT_REG_DWORD,nullptr,&light,&count);
@@ -121,13 +161,15 @@ void SettingsWindow::appearance(){
         colors.onAccent=bright?RGB(32,30,25):RGB(255,255,255);
         colors.tint=mix(colors.card,accent,dark?.42f:.17f);
     }
-    searchFill=contrast?colors.canvas:dark?RGB(36,39,46):RGB(222,227,235);
+    searchFill=contrast?colors.canvas:dark?RGB(37,38,41):RGB(224,226,231);
     if(editBrush)DeleteObject(editBrush);
     editBrush=CreateSolidBrush(searchFill);
     BOOL immersive=dark;
     resetGraphics();
     SetWindowTheme(list,contrast?nullptr:dark?L"DarkMode_Explorer":L"Explorer",nullptr);
     DwmSetWindowAttribute(hwnd,DWMWA_USE_IMMERSIVE_DARK_MODE,&immersive,sizeof(immersive));
+    COLORREF borderColor=DWMWA_COLOR_NONE;
+    DwmSetWindowAttribute(hwnd,DWMWA_BORDER_COLOR,&borderColor,sizeof(borderColor));
     DwmSetWindowAttribute(hwnd,DWMWA_CAPTION_COLOR,&colors.canvas,sizeof(COLORREF));
     if(listBrush)DeleteObject(listBrush);
     listBrush=CreateSolidBrush(colors.card);
@@ -149,6 +191,9 @@ void SettingsWindow::appearance(){
     for(auto& c:controls)SendMessageW(c.hwnd,WM_SETFONT,WPARAM(body),FALSE);
     SendMessageW(search,WM_SETFONT,WPARAM(body),FALSE);
     SendMessageW(list,WM_SETFONT,WPARAM(body),FALSE);
+    SendMessageW(dateTitle,WM_SETFONT,WPARAM(body),FALSE);
+    SendMessageW(dateList,WM_SETFONT,WPARAM(body),FALSE);
+    SetWindowTheme(dateList,contrast?nullptr:dark?L"DarkMode_Explorer":L"Explorer",nullptr);
 }
 
 // Only the two local patterns below can enter the offscreen renderer. The
@@ -156,9 +201,9 @@ void SettingsWindow::appearance(){
 void SettingsWindow::prepare(Layer& layer,RECT lens,int radius,float pressure,POINT contact){
     pressure=std::clamp(pressure,0.f,1.f);
     if(!pressure)contact={};
-    if(layer.material==app.settings.preset && layer.pressure==pressure &&
+    if(layer.material==app.settings.glassPercent() && layer.pressure==pressure &&
        EqualRect(&layer.lens,&lens) && layer.touch.x==contact.x && layer.touch.y==contact.y)return;
-    layer.lens=lens;layer.material=app.settings.preset;layer.pressure=pressure;layer.touch=contact;
+    layer.lens=lens;layer.material=app.settings.glassPercent();layer.pressure=pressure;layer.touch=contact;
     layer.simplified=true;
     if(!app.opaque&&!contrast){
         ++settingsFrames;
@@ -170,7 +215,7 @@ void SettingsWindow::prepare(Layer& layer,RECT lens,int radius,float pressure,PO
 
 void SettingsWindow::drawRail(HDC dc,int left,int top){
     const auto& c=colors;
-    const auto box=rect(9,9,214,572);
+    const auto box=rect(railInset,railInset,214,height-2*railInset);
     if(rail.source.empty()){
         rail.w=box.right-box.left;rail.h=box.bottom-box.top;
         // A diffuse, low frequency version of the artwork. It stays in the
@@ -184,7 +229,7 @@ void SettingsWindow::drawRail(HDC dc,int left,int top){
                 auto value=[&](int index){return float((swatch[index]>>shift)&255);};
                 float a=std::lerp(value(i),value(i+1),u);
                 float b=std::lerp(value(i+32),value(i+33),u);
-                return unsigned(std::lerp(float(base),std::lerp(a,b,v),dark?.13f:.09f))<<shift;
+                return unsigned(std::lerp(float(base),std::lerp(a,b,v),dark?.075f:.05f))<<shift;
             };
             rail.source[size_t(y)*rail.w+x]=0xff000000u|sample(16,dark?42:246)|
                 sample(8,dark?43:246)|sample(0,dark?47:249);
@@ -209,7 +254,7 @@ void SettingsWindow::drawRail(HDC dc,int left,int top){
                         rad-std::abs(v))+.5f,0.f,1.f);
                     auto& pixel=rail.source[size_t(row)*rail.w+col];
                     COLORREF start=RGB((pixel>>16)&255,(pixel>>8)&255,pixel&255);
-                    auto value=mix(start,accent,.9f*coverage);
+                    auto value=mix(start,accent,(dark?.28f:.19f)*coverage);
                     pixel=0xff000000u|GetRValue(value)<<16|GetGValue(value)<<8|GetBValue(value);
                 }
             }
@@ -219,11 +264,11 @@ void SettingsWindow::drawRail(HDC dc,int left,int top){
     auto& image=filtering?railBase:rail.pixels;
     RECT frame=box;OffsetRect(&frame,-left,-top);
     if(rail.simplified||contrast||app.opaque){
-        roundBox(dc,frame,px(21),c.card,contrast?c.line:CLR_INVALID);
+        roundBox(dc,frame,px(railRadius),c.card,contrast?c.line:CLR_INVALID);
         OffsetRect(&lens,frame.left,frame.top);
-        if(!filtering)roundBox(dc,lens,px(16),accent);
+        if(!filtering)roundBox(dc,lens,px(16),contrast?c.accent:c.tint);
     }else if(!left){
-        roundBox(dc,frame,px(21),0,CLR_INVALID,&image);
+        roundBox(dc,frame,px(railRadius),0,CLR_INVALID,&image);
     }else{
         BITMAPINFO info{};
         auto& header=info.bmiHeader;
@@ -235,6 +280,7 @@ void SettingsWindow::drawRail(HDC dc,int left,int top){
 
 void SettingsWindow::drawPreview(HDC dc,RECT bounds,int id){
     const bool clock=id==ClockPreview;
+    const int radiusPx=px(clock?itemRadius:groupRadius);
     auto& p=preview;
     const auto& c=colors;
     const int w=bounds.right,h=bounds.bottom;
@@ -245,10 +291,10 @@ void SettingsWindow::drawPreview(HDC dc,RECT bounds,int id){
     const auto& cfg=app.config;
     if(!clock&&cfg.hidden){
         fill(dc,bounds,c.canvas);
-        if(contrast)roundBox(dc,bounds,px(13),c.card,c.line);
+        if(contrast)roundBox(dc,bounds,radiusPx,c.card,c.line);
         else{
-            roundBox(dc,bounds,px(13),0,CLR_INVALID,&p.source);
-            roundBox(dc,bounds,px(13),RGB(15,18,43),CLR_INVALID,nullptr,138);
+            roundBox(dc,bounds,radiusPx,0,CLR_INVALID,&p.source);
+            roundBox(dc,bounds,radiusPx,RGB(15,18,43),CLR_INVALID,nullptr,138);
         }
         COLORREF ink=contrast?c.ink:RGB(255,255,255);
         {
@@ -289,8 +335,8 @@ void SettingsWindow::drawPreview(HDC dc,RECT bounds,int id){
         else RemovePropW(child(id),L"GlassPressure");
     }
     fill(dc,bounds,clock?c.card:c.canvas);
-    if(contrast)roundBox(dc,bounds,px(13),c.canvas,c.line);
-    else roundBox(dc,bounds,px(13),0,CLR_INVALID,p.simplified?&p.source:&p.pixels);
+    if(contrast)roundBox(dc,bounds,radiusPx,c.canvas,c.line);
+    else roundBox(dc,bounds,radiusPx,0,CLR_INVALID,p.simplified?&p.source:&p.pixels);
     if(p.simplified)roundBox(dc,lens,radius,c.card,c.line);
     auto ink=p.simplified?c.ink:RGB(255,255,255);
     auto centered=[&](RECT box,HFONT font,const wchar_t* text){
@@ -343,7 +389,7 @@ void SettingsWindow::draw(HDC dc){
         label(out,rect(x,y,w,h),f,color,value);
     };
     auto group=[&](int y,int h){
-        roundBox(out,rect(contentX,y,contentW,h),px(13),c.card,contrast?c.line:mix(c.canvas,c.ink,dark?.1f:.07f));
+        roundBox(out,rect(contentX,y,contentW,h),px(groupRadius),c.card,contrast?c.line:mix(c.canvas,c.ink,dark?.1f:.07f));
     };
     auto divider=[&](int y,int inset=16){
         auto line=rect(contentX+inset,y,contentW-inset-16,1);
@@ -358,9 +404,10 @@ void SettingsWindow::draw(HDC dc){
     roundBox(out,rect(22,54,188,31),px(15),searchFill,GetFocus()==search?accent:contrast?c.line:CLR_INVALID);
     text(32,54,18,31,L"\uE721",symbol,c.muted);
     if(!GetWindowTextLengthW(search)){
-        DrawIconEx(out,px(28),px(106),LoadIconW(app.instance,MAKEINTRESOURCEW(101)),px(41),px(41),0,nullptr,DI_NORMAL);
+        const HICON mark=logo.image?logo.image.get():LoadIconW(app.instance,MAKEINTRESOURCEW(101));
+        DrawIconEx(out,px(28),px(106),mark,px(41),px(41),0,nullptr,DI_NORMAL);
         text(79,103,129,24,L"LumaTiles",brand,c.ink);
-        text(79,126,131,20,L"版本 0.3.0",captionFont,c.muted);
+        text(79,126,131,20,L"版本 0.1.0",captionFont,c.muted);
     }else{
         text(30,107,168,30,matches?L"搜索结果":L"没有匹配的设置",heading,c.ink);
         if(!matches)text(30,137,170,24,L"试试“壁纸”或“隐藏”",captionFont,c.muted);
@@ -383,8 +430,11 @@ void SettingsWindow::draw(HDC dc){
         row(206,L"强调色");
         text(250,240,400,30,L"液态玻璃",heading,c.ink);
         group(271,132);
-        text(505,289,274,28,L"程序坞与小组件",body,c.ink);
-        text(505,359,284,26,app.opaque||preview.simplified?L"当前使用简化材质":L"按住左侧时钟可以预览按压效果",captionFont,c.muted);
+        text(503,288,236,28,app.opaque?L"统一材质 · 简化显示":L"统一材质",body,c.ink);
+        label(out,rect(690,288,98,28),body,c.muted,std::to_wstring(scaleOf(Material))+L"%",DT_RIGHT);
+        text(503,358,76,25,L"清透",captionFont,c.muted);
+        label(out,rect(607,358,82,25),captionFont,c.muted,L"均衡",DT_CENTER);
+        label(out,rect(712,358,76,25),captionFont,c.muted,L"厚晶",DT_RIGHT);
         text(250,409,200,30,L"壁纸",heading,c.ink);
         group(440,121);
         constexpr PCWSTR tips[]={L"根据画面变化调整刷新频率",L"降低刷新频率，减少耗电",L"切换壁纸或手动刷新时更新"};
@@ -405,36 +455,41 @@ void SettingsWindow::draw(HDC dc){
             L"也可以右键单击通知区域的 LumaTiles 图标，隐藏或显示程序坞。",captionFont,c.muted);
     }else if(page==Apps){
         text(250,72,235,30,L"已固定 "+std::to_wstring(app.count())+L" / "+std::to_wstring(MaxPins),body,c.muted);
-        roundBox(out,rect(contentX,113,contentW,412),px(13),c.card,dropping?accent:c.line);
+        roundBox(out,rect(contentX,113,contentW,412),px(groupRadius),c.card,dropping?accent:c.line);
         int n=int(SendMessageW(list,LB_GETSELCOUNT,0,0));
         if(app.count())text(251,531,300,32,n?L"已选择 "+std::to_wstring(n)+L" 个应用":L"按住 Ctrl 或 Shift 可多选",captionFont,c.muted);
+    }else if(widgetPane!=General){
+        drawWidgetPane(out);
     }else{
         text(250,72,300,30,app.desk.awake?L"在桌面上显示":L"小组件未能启动",heading,c.ink);
-        group(110,200);
-        constexpr PCWSTR icons[]={L"\uE823",L"\uE787",L"\uE9D5",L"\uE706"};
-        constexpr COLORREF hues[]={RGB(69,75,89),RGB(241,73,77),RGB(239,145,34),RGB(26,151,237)};
-        for(int i=0;i<4;++i){
-            if(i)divider(110+i*50,52);
-            badge(out,rect(264,123+i*50,24,24),hues[i],icons[i],glyph,contrast);
-            text(300,120+i*50,84,30,widgets::labels[i],body,c.ink);
+        group(105,220);
+        constexpr PCWSTR icons[]={L"\uE823",L"\uE787",L"\uE9D5",L"\uE706",L"\uE8D6"};
+        constexpr COLORREF hues[]={RGB(69,75,89),RGB(241,73,77),RGB(239,145,34),RGB(26,151,237),RGB(232,51,88)};
+        for(int i=0;i<widgets::cardCount;++i){
+            if(i)divider(105+i*44,52);
+            badge(out,rect(264,115+i*44,24,24),hues[i],icons[i],glyph,contrast);
+            text(300,112+i*44,84,30,widgets::labels[i],body,c.ink);
         }
-        auto pending=std::count_if(s.tasks.begin(),s.tasks.end(),[](auto& t){return !t.done;});
-        if(pending)text(374,220,193,30,std::to_wstring(pending)+L" 项待办",captionFont,c.muted);
+        constexpr int detailX=385;
+        text(379,200,44,30,L"勾选色",captionFont,c.muted);
+        text(detailX,288,103,30,app.desk.music.summary(app.desk),captionFont,c.muted);
+        text(498,288,60,30,L"在线歌词",captionFont,c.muted);
         const auto& weather=app.desk.cards[3].view.weather;
         std::wstring status=s.city;
         if(!s.slots[3].visible)status+=L" · 已暂停";
         else if(weather.loading)status+=L" · 查询中";
         else if(weather.valid)status+=L" · "+std::to_wstring(weather.temp)+L" °C";
-        if(!s.city.empty())text(349,270,138,30,status,captionFont,c.muted);
+        if(!s.city.empty())text(detailX,244,104,30,status,captionFont,c.muted);
         if(!weather.error.empty() && s.slots[3].visible)
-            text(251,311,536,26,weather.error,captionFont,c.danger);
+            text(251,326,536,26,weather.error,captionFont,c.danger);
         else if(!s.city.empty() && app.desk.weather.deferRefresh && !weather.valid)
-            text(251,311,536,26,L"天气将在手动刷新后更新",captionFont,c.muted);
-        text(250,339,200,30,L"样式与布局",heading,c.ink);
-        group(378,154);
-        scaleRow(404,widgets::Size,L"组件大小");divider(429);
-        row(455,L"文字颜色");divider(480);
-        row(506,L"锁定位置");
+            text(251,326,536,26,L"天气将在手动刷新后更新",captionFont,c.muted);
+        else text(251,326,550,26,L"开启在线歌词后，仅在本地缺少歌词时向网易云查询。",captionFont,c.muted);
+        text(250,355,200,30,L"样式与布局",heading,c.ink);
+        group(395,141);
+        scaleRow(418,widgets::Size,L"整体缩放");divider(442);
+        row(465,L"文字颜色");divider(489);
+        row(512,L"锁定位置");
     }
     if(dropping && page!=Apps){
         roundBox(out,rect(contentX,555,contentW,30),px(14),c.tint);
@@ -448,8 +503,8 @@ void SettingsWindow::drawScheme(HDC dc,RECT bounds,int id,bool selected,bool ove
     RECT thumb=rect(6,5,96,63);
     if(selected||over){
         RECT ring=thumb;InflateRect(&ring,px(4),px(4));
-        roundBox(dc,ring,px(12),selected?accent:c.off);
-        InflateRect(&ring,-px(2),-px(2));roundBox(dc,ring,px(10),c.card);
+        roundBox(dc,ring,px(itemRadius+4),selected?accent:c.off);
+        InflateRect(&ring,-px(2),-px(2));roundBox(dc,ring,px(itemRadius+2),c.card);
     }
     const int w=thumb.right-thumb.left,h=thumb.bottom-thumb.top;
     if(schemeArt.empty())schemeArt=settingsArt(w,h,false);
@@ -457,8 +512,8 @@ void SettingsWindow::drawScheme(HDC dc,RECT bounds,int id,bool selected,bool ove
         const COLORREF paper=night?RGB(41,42,47):RGB(255,255,255);
         const COLORREF pane=night?RGB(61,65,76):RGB(226,231,244);
         const COLORREF rule=night?RGB(102,106,117):RGB(203,208,217);
-        roundBox(dc,thumb,px(8),0,CLR_INVALID,&schemeArt);
-        if(night)roundBox(dc,thumb,px(8),RGB(23,13,37),CLR_INVALID,nullptr,99);
+        roundBox(dc,thumb,px(itemRadius),0,CLR_INVALID,&schemeArt);
+        if(night)roundBox(dc,thumb,px(itemRadius),RGB(23,13,37),CLR_INVALID,nullptr,99);
         roundBox(dc,rect(31,14,62,34),px(4),pane);
         roundBox(dc,rect(17,22,64,38),px(5),RGB(0,0,0),CLR_INVALID,nullptr,45);
         roundBox(dc,rect(17,20,64,38),px(5),paper);
@@ -541,10 +596,35 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
     wchar_t title[96]{};GetWindowTextW(control,title,96);
     auto box=r;
     const auto pos=std::find_if(controls.begin(),controls.end(),[&](const auto& b){return b.hwnd==control;});
-    if(kind==Style::Preview)drawPreview(out,r,id);
+    if(kind==Style::Calendar)drawDateGrid(control,out);
+    else if(kind==Style::Preview)drawPreview(out,r,id);
     else if(kind==Style::Scheme)drawScheme(out,r,id,on,over);
     else if(kind==Style::Slider)drawSlider(out,r,control,over);
-    else if(kind==Style::Swatch){
+    else if(kind==Style::Tint){
+        fill(out,r,c.card);
+        const int index=id-widgets::TaskTint;
+        if(!index||contrast){
+            InflateRect(&box,-px(2),-px(4));
+            const auto bg=on?(contrast?c.accent:c.tint):over?c.hover:c.field;
+            roundBox(out,box,px(11),bg,contrast?c.line:CLR_INVALID);
+            const auto name=widgets::taskColors[index].name;
+            label(out,box,captionFont,contrast&&on?c.onAccent:on?c.accent:c.ink,
+                  index?std::wstring(1,*name):name,DT_CENTER);
+        }else{
+            auto rgb=widgets::taskTintRgb(index,!dark);
+            auto color=RGB((rgb>>16)&255,(rgb>>8)&255,rgb&255);
+            auto circle=[&](int radius,COLORREF paint){
+                const int x=r.right/2,y=r.bottom/2,d=px(radius);
+                roundBox(out,{x-d,y-d,x+d+1,y+d+1},d,paint);
+            };
+            if(on||over){
+                circle(12,on?color:c.off);
+                circle(10,c.card);
+            }
+            circle(pressed?7:8,color);
+            if(on)label(out,r,symbol,dark?RGB(16,17,21):RGB(255,255,255),L"\uE73E",DT_CENTER);
+        }
+    }else if(kind==Style::Swatch){
         fill(out,r,c.card);
         auto color=swatches[id-Accent];
         if(on||over)roundBox(out,rect(2,2,28,28),px(14),on?color:c.off);
@@ -563,7 +643,7 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
             constexpr COLORREF hues[]={RGB(119,77,228),RGB(30,133,243),RGB(245,129,37),RGB(8,161,143)};
             constexpr PCWSTR icons[]={L"\uE790",L"\uE7F4",L"\uE8A9",L"\uECA5"};
             badge(out,rect(11,8,21,21),hues[index],icons[index],symbol,contrast);
-            label(out,rect(41,0,151,navH),body,on?c.onAccent:c.ink,title);
+            label(out,rect(41,0,151,navH),body,on&&contrast?c.onAccent:c.ink,title);
         }else{
             label(out,rect(10,0,24,40),glyph,c.muted,L"\uE7E8",DT_CENTER);
             label(out,rect(41,0,151,40),body,over?c.danger:c.muted,title);
@@ -601,24 +681,35 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
             roundBox(out,thumb,d/2,contrast?c.onAccent:enabled?RGB(255,255,255):c.off);
         }
     }else if(kind==Style::Segment){
-        fill(out,r,c.card);
+        fill(out,r,id>=WidgetTab&&id<WidgetTab+3?c.canvas:c.card);
         auto track=r;
         for(const auto& b:controls)if(b.style==kind&&b.page==pos->page&&b.y==pos->y){
             track.left=std::min(track.left,LONG(px(b.x)-px(pos->x)));
             track.right=std::max(track.right,LONG(px(b.x+b.w)-px(pos->x)));
         }
-        roundBox(out,track,px(14),c.field,contrast?c.line:CLR_INVALID);
+        roundBox(out,track,r.bottom/2,c.field,contrast?c.line:CLR_INVALID);
         InflateRect(&box,-px(2),-px(2));
-        if(!on&&(over||pressed))roundBox(out,box,px(13),c.hover);
+        const int radius=(box.bottom-box.top)/2;
+        if(!on&&(over||pressed))roundBox(out,box,radius,c.hover);
         if(pos->goal>=0){
             const int shift=int(std::lround(pos->thumb.x*dpi/96.f))-px(pos->x);
             OffsetRect(&box,shift,0);
             auto shade=box;OffsetRect(&shade,0,px(1));
-            roundBox(out,shade,px(13),0,CLR_INVALID,nullptr,38);
+            roundBox(out,shade,radius,0,CLR_INVALID,nullptr,25);
             if(pressed&&on)InflateRect(&box,-px(1),-px(1));
-            roundBox(out,box,px(13),contrast?c.accent:dark?RGB(109,109,114):c.card);
+            roundBox(out,box,radius,contrast?c.accent:dark?RGB(109,109,114):c.card);
         }
-        label(out,r,body,!enabled?c.off:on&&contrast?c.onAccent:c.ink,title,DT_CENTER);
+        const auto ink=!enabled?c.off:on&&contrast?c.onAccent:c.ink;
+        if(id>=WidthChoice&&id<WidthChoice+6){
+            const bool wide=(id-WidthChoice)%2;
+            auto shape=rect(wide?21:26,8,wide?23:12,12);
+            auto color=on&&!contrast?c.accent:ink;
+            roundBox(out,shape,px(3),color);
+            InflateRect(&shape,-std::max(1,px(1)),-std::max(1,px(1)));
+            roundBox(out,shape,px(2),on&&contrast?c.accent:on?c.card:c.field);
+            auto name=r;name.left+=px(28);
+            label(out,name,body,ink,title,DT_CENTER);
+        }else label(out,r,body,ink,title,DT_CENTER);
     }else{
         const bool outside=id==AddShell||id==AddFile||id==Up||id==Down||id==Unpin||id==widgets::Show||
             id==widgets::ToggleAll||id==widgets::Reset||id==widgets::WeatherInfo||id==Reveal;
@@ -633,17 +724,14 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
             if(primary)ink=c.onAccent;
             InflateRect(&box,-px(1),-px(2));
             if(pressed)OffsetRect(&box,0,px(1));
-            auto button=primary?accent:contrast?c.card:dark?RGB(76,76,80):RGB(255,255,255);
-            if(pressed)button=mix(button,0,.2f);
-            else if(over)button=mix(button,dark?RGB(255,255,255):0,.08f);
-            if(!enabled)button=mix(ground,c.ink,.055f);
-            if(!pressed&&enabled){
-                RECT shade=box;InflateRect(&shade,1,1);OffsetRect(&shade,0,1);
-                roundBox(out,shade,px(12),0,CLR_INVALID,nullptr,dark?45:21);
-            }
-            auto stroke=contrast?c.line:primary?mix(button,0,.1f):dark?mix(button,c.ink,.1f):mix(button,0,.13f);
-            roundBox(out,box,px(12),button,enabled?stroke:CLR_INVALID);
-            label(out,box,body,enabled?ink:c.off,title,DT_CENTER);
+            auto button=primary?accent:contrast?c.card:mix(ground,c.ink,dark?.13f:.068f);
+            if(pressed)button=mix(button,primary?0:c.ink,.14f);
+            else if(over)button=mix(button,primary?0:c.ink,.065f);
+            if(!enabled)button=mix(ground,c.ink,.038f);
+            roundBox(out,box,(box.bottom-box.top)/2,button,contrast?c.line:CLR_INVALID);
+            if(id==DatePrevious||id==DateNext)
+                label(out,box,symbol,enabled?ink:c.off,id==DatePrevious?L"\uE76B":L"\uE76C",DT_CENTER);
+            else label(out,box,body,enabled?ink:c.off,title,DT_CENTER);
         }
     }
     if(GetFocus()==control && !(SendMessageW(control,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)){
@@ -668,7 +756,7 @@ void SettingsWindow::drawPin(const DRAWITEMSTRUCT& item){
     const HDC out=item.hDC;
     bool chosen=item.itemState&ODS_SELECTED;
     fill(out,r,c.card);
-    if(chosen)roundBox(out,r,px(11),contrast?c.accent:c.tint);
+    if(chosen)roundBox(out,r,px(itemRadius),contrast?c.accent:c.tint);
     else if(item.itemID+1<names.size())
         fill(out,{r.left+px(55),r.bottom-1,r.right-px(13),r.bottom},c.line);
     const auto ink=chosen&&contrast?c.onAccent:c.ink;
@@ -686,13 +774,18 @@ void SettingsWindow::drawPin(const DRAWITEMSTRUCT& item){
     if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT))DrawFocusRect(out,&r);
 }
 
+#include "SettingsDatesPaint.inl"
+
 LRESULT CALLBACK SettingsWindow::controlProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR code,DWORD_PTR ref){
     auto& panel=*reinterpret_cast<SettingsWindow*>(ref);
     if(msg==WM_NCDESTROY)RemoveWindowSubclass(w,controlProc,code);
     if(!panel.ready)return DefSubclassProc(w,msg,wp,lp);
-    if(w==panel.search){
+    if(w==panel.dateList)return DefSubclassProc(w,msg,wp,lp);
+    if(Style(code)==Style::Calendar&&panel.dateGridInput(msg,wp,lp))return 0;
+    if(w==panel.search||w==panel.dateTitle){
+        const bool event=w==panel.dateTitle;
         if(msg==WM_SETFOCUS||msg==WM_KILLFOCUS){
-            auto area=panel.rect(22,54,188,31);
+            auto area=event?panel.rect(264,403,240,36):panel.rect(22,54,188,31);
             InvalidateRect(panel.hwnd,&area,FALSE);
             InvalidateRect(w,nullptr,FALSE);
         }
@@ -702,8 +795,8 @@ LRESULT CALLBACK SettingsWindow::controlProc(HWND w,UINT msg,WPARAM wp,LPARAM lp
         if((msg==WM_PAINT||msg==WM_PRINTCLIENT)&&!GetWindowTextLengthW(w)&&GetFocus()!=w){
             RECT area{};GetClientRect(w,&area);
             PAINTSTRUCT ps{};HDC dc=msg==WM_PAINT?BeginPaint(w,&ps):HDC(wp);
-            fill(dc,area,panel.searchFill);
-            label(dc,area,panel.body,panel.colors.muted,L"搜索设置");
+            fill(dc,area,event?panel.colors.card:panel.searchFill);
+            label(dc,area,panel.body,panel.colors.muted,event?L"输入特殊日期名称":L"搜索设置");
             if(msg==WM_PAINT)EndPaint(w,&ps);
             return 0;
         }
