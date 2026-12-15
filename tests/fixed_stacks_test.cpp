@@ -8,16 +8,21 @@ namespace fs=std::filesystem;
 
 namespace {
 bool canonical(const State& s){
-    if(s.stacks.size()!=4||s.stacks[0].members!=std::vector<int>{0,7}||
+    if(s.stacks.size()!=4||
        s.stacks[1].members!=std::vector<int>{1,2}||s.stacks[3].members!=std::vector<int>{5,6}||
        s.stacks[0].automatic||!s.stacks[1].automatic||s.stacks[2].automatic||!s.stacks[3].automatic)
         return false;
     const auto& weather=s.stacks[2].members;
-    if(weather.size()<2||weather[0]!=3||weather.size()+7>maxCards||
-       weather.size()+7!=s.extras.size()+cardCount)return false;
+    const int last=cardCount+int(s.extras.size())-1;
+    const bool timer=s.countdownAt(last);
+    std::vector<int> clocks{0,7};
+    if(timer)clocks.push_back(last);
+    if(s.stacks[0].members!=clocks||weather.size()<2||weather[0]!=3||
+       weather.size()+7+timer>maxCards||weather.size()+7+timer!=s.extras.size()+cardCount)return false;
     for(int i=1;i<int(weather.size());++i)if(weather[i]!=7+i)return false;
     for(const auto& g:s.stacks){
         if(!acceptsStack(s,g.members)||g.active<0||g.active>=int(g.members.size()))return false;
+        if(g.pageCount()&&!g.included(g.active))return false;
         auto anchor=s.slot(g.members[g.active]);
         anchor.visible=false;
         for(int i:g.members)if(i!=g.members[g.active]&&s.slot(i)!=anchor)return false;
@@ -119,6 +124,91 @@ int main(){
     CHECK(saveState(dir,restored)&&loadState(dir,mixed));
     CHECK(stable(mixed)&&mixed.profiles==restored.profiles&&mixed.capture(L"")==restored.capture(L""));
     CHECK(mixed.tasks.size()==2&&mixed.dates==before.dates&&mixed.musicOnline);
+
+    // A v9 desktop may contain two visible windows or a hidden selection.
+    // Normalize each layout to the visible top card without reviving a hidden group.
+    State split=fresh;
+    for(int i=0;i<int(split.stacks.size());++i){
+        auto& g=split.stacks[i];
+        g.enabled=false;
+        g.active=1;
+        for(int j=0;j<int(g.members.size());++j){
+            const int member=g.members[j];
+            split.slot(member)={i!=3&&(i!=1||j==0),true,j?L"副屏":L"主屏",.12+.4*j,.1+.2*i};
+            CHECK(split.groupOf(member)==i&&!split.stacked(member)&&split.stackOf(member)==-1);
+        }
+    }
+    CHECK(split.groupOf(4)==-1&&split.slot(4)==fresh.slot(4));
+    full.stacks[2].enabled=false;
+    full.stacks[2].active=15;
+    full.slot(22)={true,true,L"西",.81,.19};
+    full.extras[6].city.clear();
+    split.profiles={full.capture(L"多城市"),split.capture(L"旧布局")};
+    CHECK(saveState(dir,split)&&loadState(dir,restored));
+    useFixedStacks(restored);
+    CHECK(stable(restored));
+    CHECK(restored.slot(7)==split.slot(7)&&!restored.slot(0).visible);
+    CHECK(restored.slot(1)==split.slot(1)&&!restored.slot(2).visible);
+    CHECK(restored.slot(8)==split.slot(8)&&!restored.slot(3).visible);
+    CHECK(!restored.slot(5).visible&&!restored.slot(6).visible&&restored.stacks[3].active==1);
+    CHECK(restored.capture(L"旧布局")==restored.profiles.back());
+    restored.apply(restored.profiles.front());
+    auto& cities=restored.stacks[2];
+    CHECK(cities.active==15&&restored.slot(22)==full.slot(22));
+    CHECK(!restored.slot(3).visible&&!restored.stacked(3));
+    cities.removed=(1u<<0)|(1u<<14);
+    CHECK(cities.nextPage(1)==1&&cities.nextPage(-1)==13&&cities.pageCount()==14);
+    CHECK(stable(restored));
+    cities.removed=0xffffu;
+    restored.slot(22).visible=false;
+    CHECK(cities.pageCount()==0&&cities.nextPage(1)==15&&stable(restored));
+    CHECK(saveState(dir,restored)&&loadState(dir,split)&&stable(split));
+    CHECK(split.capture(L"")==restored.capture(L"")&&restored.profiles==split.profiles);
+
+    // Keep city IDs stable even when all 16 pages and the optional timer
+    // coexist. Inserting a timer must not switch a pinned or hidden clock.
+    State timed=restored;
+    timed.desktopHidden=true;
+    timed.tileGlass[int(Kind::Clock)]=0;
+    timed.tileInk[int(Kind::Tasks)]=2;
+    auto& clocks=timed.stacks[0];
+    clocks.active=1;
+    clocks.enabled=false;
+    clocks.removed=1;
+    timed.slot(0)={false,true,L"南",.21,.57};
+    timed.slot(7)={true,true,L"南",.21,.57};
+    clocks.separated={timed.slot(0),timed.slot(7)};
+    const auto beforeTimer=timed.capture(L"工作");
+    CHECK(addCountdownPage(timed)==23&&addCountdownPage(timed)==23);
+    CHECK(timed.countdownAt(23)&&!timed.countdownAt(7)&&!timed.countdownAt(22));
+    CHECK(clocks.active==1&&!clocks.enabled&&clocks.removed==1&&clocks.separated.size()==3);
+    CHECK(clocks.nextPage(1)==2&&timed.slot(23)==timed.slot(0)&&timed.slot(7).visible);
+    CHECK(timed.cityAt(22)==L"城市15"&&stable(timed));
+    clocks.active=2;
+    timed.slot(7).visible=false;
+    timed.slot(23).visible=true;
+    timed.profiles={beforeTimer,timed.capture(L"计时")};
+    CHECK(saveState(dir,timed)&&loadState(dir,restored));
+    useFixedStacks(restored);
+    CHECK(stable(restored)&&restored.capture(L"")==timed.capture(L"")&&restored.profiles==timed.profiles);
+    CHECK(restored.desktopHidden&&restored.tileGlass==timed.tileGlass&&restored.tileInk==timed.tileInk);
+    restored.apply(beforeTimer);
+    CHECK(!restored.countdownAt(23)&&restored.slot(7).visible&&restored.desktopHidden);
+    CHECK(restored.tileGlass==timed.tileGlass&&restored.tileInk==timed.tileInk);
+    restored.apply(timed.profiles.back());
+    CHECK(restored.countdownAt(23)&&restored.slot(23).visible&&restored.desktopHidden);
+    restored.slot(23).visible=false;
+    CHECK(stable(restored)&&!restored.slot(7).visible);
+
+    State optional=fresh;
+    optional.slot(0).visible=false;
+    optional.stacks[0].removed=3;
+    CHECK(addCountdownPage(optional)==9&&optional.stacks[0].removed==7&&stable(optional));
+    optional.stacks[0].removed=4;
+    optional.slot(0).visible=true;
+    CHECK(optional.stacked(0)&&optional.stacks[0].nextPage(-1)==1&&stable(optional));
+    State noGroup;
+    CHECK(addCountdownPage(noGroup)==-1&&noGroup.extras.empty());
     fs::remove(dir/L"widgets.dat");
     fs::remove(dir/L"widgets.bak");
     fs::remove(dir);

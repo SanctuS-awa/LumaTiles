@@ -23,12 +23,18 @@ constexpr uint32_t dateVersion = 0x05574d4c;    // LMW + version 5, card widths 
 constexpr uint32_t layoutVersion = 0x06574d4c;  // LMW + version 6, instances and named layouts
 constexpr uint32_t telemetryVersion = 0x07574d4c; // LMW + version 7, system and battery instances
 constexpr uint32_t stackVersion = 0x08574d4c; // LMW + version 8, ordered groups per layout
+constexpr uint32_t splitVersion = 0x09574d4c; // LMW + version 9, optional stacks and independent positions
+constexpr uint32_t removalVersion = 0x0a574d4c; // LMW + version 10, per-page removals in each layout
+constexpr uint32_t desktopVersion = 0x0b574d4c; // LMW + version 11, desktop visibility, tile styles and timer page
+constexpr int legacyMaxCards = 23;
+static_assert(kindCount==7); // v11 stores seven pairs of signed style overrides.
+static_assert(maxCards < 32);
 constexpr Kind adjustable[] = {Kind::Calendar,Kind::Tasks,Kind::Weather};
 constexpr size_t musicSlot = static_cast<size_t>(Kind::Music);
 static_assert(musicSlot == 4 && std::tuple_size_v<decltype(State::slots)> == musicSlot + 1);
-// A full layout stores up to maxCards monitor names (256 UTF-16 units each)
-// alongside locations. Bound the active layout plus 12 saved copies.
-constexpr DWORD maxBytes = 256 * 1024;
+// Each layout can store two sets of maxCards monitor names (256 UTF-16
+// units each) plus locations. Bound the active layout and 12 saved copies.
+constexpr DWORD maxBytes = 512 * 1024;
 using Bytes = std::vector<BYTE>;
 
 std::wstring_view trimmed(std::wstring_view raw) {
@@ -57,8 +63,15 @@ bool validStacks(const State& s) {
     for (const auto& group : s.stacks) {
         if (!acceptsStack(s,group.members) || group.active < 0 ||
             group.active >= int(group.members.size())) return false;
+        if (group.removed >> group.members.size()) return false;
+        const int top = group.members[group.active];
+        if (!group.included(group.active) && (group.pageCount() || s.slot(top).visible)) return false;
+        if (!group.separated.empty() && group.separated.size() != group.members.size()) return false;
+        for (const auto& slot : group.separated) if (!validSlot(slot)) return false;
         for (int i : group.members) {
-            if (assigned[i] || (i != group.members[group.active] && s.slot(i).visible)) return false;
+            // Legacy v9 layouts can still contain independent visible slots.
+            if (assigned[i] || ((group.enabled || group.removed || group.hasCountdown()) &&
+                                i != top && s.slot(i).visible)) return false;
             assigned[i] = true;
         }
     }
@@ -85,6 +98,8 @@ bool validLayout(const auto& s) {
 }
 bool valid(const State& s) {
     if (!validLayout(s) || s.profiles.size() > maxProfiles) return false;
+    for (int value : s.tileGlass) if (value < -1 || value > 100) return false;
+    for (int value : s.tileInk) if (value < -1 || value > 2) return false;
     for (const auto& p : s.profiles)
         if (!validLine(p.name, maxProfileName) || trimmed(p.name).empty() || !validLayout(p)) return false;
     if (s.inkMode < 0 || s.inkMode > 2 || s.tasks.size() > maxTasks) return false;
@@ -139,18 +154,29 @@ Bytes encode(const State& s) {
         });
     };
     const bool saveTelemetry = hasTelemetry(s) || std::any_of(s.profiles.begin(), s.profiles.end(), hasTelemetry);
-    const bool saveStacks = !s.stacks.empty() || std::any_of(s.profiles.begin(), s.profiles.end(),
-        [](const Profile& p){return !p.stacks.empty();});
-    // Keep v2-v7 readable by previous releases whenever no fields would be lost.
+    // One format covers both the live desktop and every named layout.
+    uint32_t stackFormat = s.desktopHidden || s.tileGlass != State::inheritStyle ||
+                           s.tileInk != State::inheritStyle ? desktopVersion : 0;
+    auto checkStacks = [&](const auto& layout) {
+        if (layout.extras.size() > legacyMaxCards-cardCount) stackFormat = desktopVersion;
+        for (const auto& group : layout.stacks) {
+            const auto required = group.hasCountdown() ? desktopVersion : group.removed ? removalVersion :
+                (!group.enabled || !group.separated.empty()) ? splitVersion : stackVersion;
+            stackFormat = std::max(stackFormat, required);
+        }
+    };
+    checkStacks(s);
+    for (const auto& p : s.profiles) checkStacks(p);
+    // Keep v2-v10 readable by previous releases whenever no fields would be lost.
     const auto& music = s.slots[musicSlot];
     const bool anyVisible = std::any_of(s.slots.begin(), s.slots.begin() + musicSlot,
                                         [](const Slot& slot){return slot.visible;});
-    const bool saveLayouts = saveStacks || !s.extras.empty() || !s.profiles.empty();
+    const bool saveLayouts = stackFormat || !s.extras.empty() || !s.profiles.empty();
     const bool saveDatesAndWidths = saveLayouts || s.doubleWidth != defaultWidths || !s.dates.empty();
     const bool saveTint = saveDatesAndWidths || s.taskTint != 0;
     const bool saveMusic = saveTint || s.musicOnline || music.visible != anyVisible || music.placed ||
                            !music.monitor.empty() || music.x != 0 || music.y != 0;
-    put(saveStacks ? stackVersion : saveTelemetry ? telemetryVersion :
+    put(stackFormat ? stackFormat : saveTelemetry ? telemetryVersion :
         saveLayouts ? layoutVersion : saveDatesAndWidths ? dateVersion :
         saveTint ? tintVersion : saveMusic ? musicVersion : weatherVersion);
     put(uint8_t(s.zoom)); put(uint8_t(s.inkMode));
@@ -181,17 +207,29 @@ Bytes encode(const State& s) {
             extras(p.extras);
         }
     }
-    if (saveStacks) {
+    if (stackFormat) {
         auto stacks = [&](const auto& layout) {
             put(uint8_t(layout.stacks.size()));
             for (const auto& group : layout.stacks) {
                 put(uint8_t(group.members.size()));
                 put(uint8_t(group.active)); put(uint8_t(group.automatic));
                 for (int i : group.members) put(uint8_t(i));
+                if (stackFormat >= splitVersion) {
+                    put(uint8_t(group.enabled)); put(uint8_t(!group.separated.empty()));
+                    for (const auto& slot : group.separated) writeSlot(slot);
+                }
+                if (stackFormat >= removalVersion) put(group.removed);
             }
         };
         stacks(s);
         for (const auto& p : s.profiles) stacks(p);
+    }
+    if (stackFormat >= desktopVersion) {
+        put(uint8_t(s.desktopHidden));
+        for (int i=0; i<kindCount; ++i) {
+            put(int8_t(s.tileGlass[i]));
+            put(int8_t(s.tileInk[i]));
+        }
     }
     put(checksum(result));
     return result;
@@ -232,7 +270,7 @@ bool decode(std::span<const BYTE> bytes, State& state) {
     auto extras = [&](std::vector<Extra>& items) {
         const int limit = version == layoutVersion ? cardCount : kindCount;
         uint8_t n;
-        if (!get(n) || n > maxCards-cardCount) return false;
+        if (!get(n) || n > (version >= desktopVersion ? maxCards : legacyMaxCards)-cardCount) return false;
         items.resize(n);
         for (auto& item : items) {
             uint8_t kind;
@@ -245,7 +283,8 @@ bool decode(std::span<const BYTE> bytes, State& state) {
     State s;
     uint8_t zoom, inkMode;
     uint16_t count;
-    if (!get(version) || (version != stackVersion && version != telemetryVersion &&
+    if (!get(version) || (version != desktopVersion && version != removalVersion && version != splitVersion &&
+                         version != stackVersion && version != telemetryVersion &&
                          version != layoutVersion && version != dateVersion &&
                          version != tintVersion && version != musicVersion &&
                          version != weatherVersion && version != legacyVersion)
@@ -314,11 +353,30 @@ bool decode(std::span<const BYTE> bytes, State& state) {
                     if (!get(member)) return false;
                     i = member;
                 }
+                if (version < desktopVersion && group.hasCountdown()) return false;
+                if (version >= splitVersion) {
+                    bool hasPositions;
+                    if (!flag(group.enabled) || !flag(hasPositions)) return false;
+                    if (hasPositions) {
+                        group.separated.resize(pages);
+                        for (auto& slot : group.separated) if (!readSlot(slot)) return false;
+                    }
+                }
+                if (version >= removalVersion && !get(group.removed)) return false;
             }
             return true;
         };
         if (!stacks(s)) return false;
         for (auto& p : s.profiles) if (!stacks(p)) return false;
+    }
+    if (version >= desktopVersion) {
+        if (!flag(s.desktopHidden)) return false;
+        for (int i=0; i<kindCount; ++i) {
+            int8_t glass, ink;
+            if (!get(glass) || !get(ink)) return false;
+            s.tileGlass[i] = glass;
+            s.tileInk[i] = ink;
+        }
     }
     if (!bytes.empty() || !valid(s)) return false;
     state = std::move(s);

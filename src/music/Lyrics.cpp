@@ -277,7 +277,7 @@ struct Request {
     }
     JsonObject json(const std::wstring& path) const {
         check();
-        Http session=WinHttpOpen(L"LumaTiles/0.1.3",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        Http session=WinHttpOpen(L"LumaTiles/0.1.4",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
         winrt::check_bool(WinHttpSetTimeouts(session.handle,2000,3000,3000,3500));
         Http conn=WinHttpConnect(session.handle,L"music.163.com",INTERNET_DEFAULT_HTTPS_PORT,0);

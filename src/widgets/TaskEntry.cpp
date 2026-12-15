@@ -50,12 +50,14 @@ void Card::beginEntry(int taskIndex,HWND owner){
     if(edit){SetForegroundWindow(hwnd);SetFocus(edit);return;}
     if(app->locked||monitor==app->fullscreen)return;
     auto& state=app->state;
-    if(app->activeCard(index)!=index)app->cycleStack(index,1);
-    if(app->activeCard(index)!=index)return;
+    if(state.desktopHidden)app->setDesktopHidden(false);
+    if(app->activeCard(index)!=index){
+        app->cycleStack(index,1,true);
+        if(app->activeCard(index)!=index)return;
+    }
     if(!state.slot(index).visible){
-        state.slot(index).visible=true;
-        app->refreshAll(false);
-        app->save();
+        app->toggleGroup(index,owner);
+        if(!state.slot(index).visible)return;
     }
     if(owner&&owner!=hwnd)returnFocus=owner;
     else if(!returnFocus&&GetForegroundWindow()!=hwnd)returnFocus=GetForegroundWindow();

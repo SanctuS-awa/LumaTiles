@@ -89,3 +89,17 @@ StatusUninstalling=正在卸载 %1…
 UninstallStatusLabel=正在卸载 %1，请稍候。
 UninstalledAll=已卸载 %1。
 UninstalledMost=已卸载 %1，部分文件仍在使用中。请退出应用后检查安装目录。
+
+[Code]
+const
+  LumaRunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Command: String;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  if RegQueryStringValue(HKEY_CURRENT_USER, LumaRunKey, 'LumaTiles', Command) then
+    if Command = '"' + ExpandConstant('{app}\LumaTiles.exe') + '" --startup' then
+      RegDeleteValue(HKEY_CURRENT_USER, LumaRunKey, 'LumaTiles');
+end;

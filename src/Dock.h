@@ -118,7 +118,7 @@ class App {
     void showSettings();
     void anchor(luma::edge::Surface::Side edgeSide);
     void remove(int index);
-    void notify(const wchar_t* message);
+    void notify(const wchar_t* message,bool sound=false);
     void trayIcon();
     void menu(POINT screen,int index,bool fromTray=false);
     std::wstring title(int index) const;

@@ -377,6 +377,8 @@ void badge(HDC dc,RECT r,COLORREF fillColor,LPCWSTR icon,HFONT font,bool contras
 }
 }
 
+#include "SettingsComponentsPaint.inl"
+
 void SettingsWindow::draw(HDC dc){
     RECT r{};GetClientRect(hwnd,&r);
     Buffer layer(dc,r);
@@ -407,7 +409,7 @@ void SettingsWindow::draw(HDC dc){
         const HICON mark=logo.image?logo.image.get():LoadIconW(app.instance,MAKEINTRESOURCEW(101));
         DrawIconEx(out,px(28),px(106),mark,px(41),px(41),0,nullptr,DI_NORMAL);
         text(79,103,129,24,L"LumaTiles",brand,c.ink);
-        text(79,126,131,20,L"版本 0.1.3",captionFont,c.muted);
+        text(79,126,131,20,L"版本 0.1.4",captionFont,c.muted);
     }else{
         text(30,107,168,30,matches?L"搜索结果":L"没有匹配的设置",heading,c.ink);
         if(!matches)text(30,137,170,24,L"试试“壁纸”或“隐藏”",captionFont,c.muted);
@@ -458,25 +460,23 @@ void SettingsWindow::draw(HDC dc){
         roundBox(out,rect(contentX,113,contentW,412),px(groupRadius),c.card,dropping?accent:c.line);
         int n=int(SendMessageW(list,LB_GETSELCOUNT,0,0));
         if(app.count())text(251,531,300,32,n?L"已选择 "+std::to_wstring(n)+L" 个应用":L"按住 Ctrl 或 Shift 可多选",captionFont,c.muted);
+    }else if(detail>=0){
+        drawDetails(out);
     }else if(libraryPane()){
-        const auto hint=widgetPane==Catalog?L"滚动滚轮切换页面。拖动桌面上的小组件，可移动整组。":
+        const auto hint=widgetPane==Catalog?L"关闭叠放后只显示当前卡片，可在下方切换。":
             L"保存当前桌面，随时切换小组件的摆放方式。";
         text(250,60,480,28,hint,captionFont,c.muted);
     }else if(widgetPane!=General){
         drawWidgetPane(out);
     }else{
-        text(250,68,255,30,app.desk.awake?L"在桌面上显示":L"小组件未能启动",heading,c.ink);
+        text(250,68,182,30,!app.desk.awake?L"小组件未能启动":
+             editingDesktop?L"正在编辑桌面":s.desktopHidden?L"已暂时隐藏":L"在桌面上显示",heading,c.ink);
         group(103,228);
-        for(const auto& item:widgetRows){
-            const int y=item.mid-(item.index==1?19:0);
-            if(item.index)divider(y-19,52);
-            badge(out,rect(264,y-12,24,24),item.hue,item.icon,glyph,contrast);
-            text(300,y-15,item.index==1||item.index==5?165:84,30,item.title,body,c.ink);
-        }
-        constexpr int detailX=385;
+        for(const auto& item:widgetRows)if(item.index)divider(item.mid-(item.index==1?38:19),52);
+        constexpr int detailX=388;
         text(300,183,190,30,L"提醒事项勾选色",captionFont,c.muted);
-        text(476,259,252,30,L"低电量或接通电源时显示电池",captionFont,c.muted);
-        text(detailX,297,103,30,app.desk.music.summary(app.desk),captionFont,c.muted);
+        if(s.stacked(5))text(476,259,252,30,L"低电量或接通电源时显示电池",captionFont,c.muted);
+        text(411,297,81,30,app.desk.music.summary(app.desk),captionFont,c.muted);
         text(498,297,60,30,L"在线歌词",captionFont,c.muted);
         const int weatherIndex=weatherPage();
         const auto& weatherCard=app.desk.cards[weatherIndex];
@@ -490,12 +490,14 @@ void SettingsWindow::draw(HDC dc){
             text(251,332,536,26,weather.error,captionFont,c.danger);
         else if(!weatherCard.city().empty() && weatherCard.weather.deferRefresh && !weather.valid)
             text(251,332,536,26,L"天气将在手动刷新后更新",captionFont,c.muted);
-        else text(251,332,550,26,L"开启在线歌词后，仅在本地缺少歌词时向网易云查询。",captionFont,c.muted);
+        else text(251,332,550,26,editingDesktop?L"拖动卡片来排列，点左上角移除，点右下角调尺寸。":
+            s.desktopHidden?L"恢复显示后会保留上面的选择。":L"点组件名称设置尺寸、叠放、材质与文字颜色。",captionFont,c.muted);
         text(250,355,200,30,L"样式与布局",heading,c.ink);
-        group(395,141);
+        group(395,184);
         scaleRow(418,widgets::Size,L"整体缩放");divider(442);
         row(465,L"文字颜色");divider(489);
-        row(512,L"锁定位置");
+        row(512,L"锁定位置");divider(534);
+        row(556,L"登录 Windows 后自动启动");
     }
     if(dropping && page!=Apps){
         roundBox(out,rect(contentX,555,contentW,30),px(14),c.tint);
@@ -602,7 +604,15 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
     wchar_t title[96]{};GetWindowTextW(control,title,96);
     auto box=r;
     const auto pos=std::find_if(controls.begin(),controls.end(),[&](const auto& b){return b.hwnd==control;});
-    if(kind==Style::Calendar)drawDateGrid(control,out);
+    if(kind==Style::Disclosure){
+        const auto& item=widgetRows[id-Component];
+        fill(out,r,c.card);
+        if(over||pressed)roundBox(out,box,px(9),c.ink,CLR_INVALID,nullptr,pressed?30:14);
+        badge(out,rect(5,5,24,24),item.hue,item.icon,symbol,contrast);
+        auto name=rect(41,0,pos->w-62,34);
+        label(out,name,body,over?c.accent:c.ink,app.desk.displayTitle(item.index,item.title));
+        label(out,rect(pos->w-22,0,20,34),symbol,over?c.accent:c.muted,L"\uE76C",DT_CENTER);
+    }else if(kind==Style::Calendar)drawDateGrid(control,out);
     else if(kind==Style::Preview)drawPreview(out,r,id);
     else if(kind==Style::Scheme)drawScheme(out,r,id,on,over);
     else if(kind==Style::Slider)drawSlider(out,r,control,over);
@@ -719,7 +729,7 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
     }else{
         const bool outside=id==AddShell||id==AddFile||id==Up||id==Down||id==Unpin||id==widgets::Show||
             id==widgets::ToggleAll||id==widgets::Reset||id==widgets::WeatherInfo||id==Reveal||
-            id==FinishEditing||id==widgets::EditDesktop;
+            id==FinishEditing||id==widgets::EditDesktop||id==Undo||id==DetailBack||id==DetailWeatherInfo;
         const auto ground=outside?c.canvas:c.card;
         fill(out,r,ground);
         auto ink=kind==Style::Danger?c.danger:c.ink;

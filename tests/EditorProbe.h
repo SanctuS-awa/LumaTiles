@@ -15,7 +15,8 @@ using namespace widgets;
 constexpr auto libraryClass=L"LumaTiles.Library";
 constexpr auto clockTitle=L"LumaWidgets.Clock",weatherTitle=L"LumaWidgets.Weather";
 constexpr int editDesktop=240,done=1305,catalog=1301,layouts=1302;
-constexpr int groupSwitch=5100,layoutName=5050,saveLayout=5051,applyLayout=5060;
+constexpr int showAgenda=201,showDevices=239;
+constexpr int stackSwitch=5100,pinnedPage=5140,layoutName=5050,saveLayout=5051,applyLayout=5060;
 constexpr auto workLayout=L"双城",focusLayout=L"专注";
 std::ofstream logFile;
 void note(const std::string& line){
@@ -86,10 +87,11 @@ public:
         note(std::string("PASS ")+what);
         return s;
     }
-    void send(HWND w,UINT msg,WPARAM wp=0,LPARAM lp=0) const{
+    LRESULT send(HWND w,UINT msg,WPARAM wp=0,LPARAM lp=0) const{
         DWORD_PTR result{};
         require(owns(w)&&SendMessageTimeoutW(w,msg,wp,lp,SMTO_ABORTIFHUNG|SMTO_BLOCK,8000,&result),
                 "send to isolated child");
+        return LRESULT(result);
     }
     HWND control(int id) const{
         HWND w{};
@@ -103,8 +105,9 @@ public:
     void open() const{
         until("host ready",[&]{return dock()&&find(L"LumaWidgets.Card",clockTitle,false);});
         send(dock(),WM_COMMAND,editDesktop);
+        click(catalog);
         control(done);
-        control(groupSwitch);
+        control(stackSwitch);
         require(panel()&&!find(libraryClass),"library must be embedded in settings");
         note("PASS open fixed groups in settings");
     }

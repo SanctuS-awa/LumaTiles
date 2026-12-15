@@ -35,6 +35,9 @@ int main() {
         REQUIRE(first.write(reinterpret_cast<const char*>(v1), sizeof v1));
     }
     State legacy;
+    legacy.desktopHidden=true;
+    legacy.tileGlass[0]=88;
+    legacy.tileInk[4]=1;
     legacy.city = L"过期城市";
     legacy.longitude = -71;
     legacy.slots[3].placed = true;
@@ -47,6 +50,7 @@ int main() {
     legacy.profiles.push_back(legacy.capture(L"旧值"));
     legacy.slots[4].visible = false;
     REQUIRE(loadState(dir, legacy));
+    REQUIRE(!legacy.desktopHidden&&legacy.tileGlass==State::inheritStyle&&legacy.tileInk==State::inheritStyle);
     REQUIRE(legacy.taskTint == 0);
     REQUIRE(legacy.doubleWidth == defaultWidths && legacy.dates.empty());
     REQUIRE(legacy.extras.empty() && legacy.profiles.empty() && legacy.stacks.empty());
@@ -350,7 +354,7 @@ int main() {
         full.profiles.push_back(full.capture(std::wstring(maxProfileName,wchar_t(L'甲'+i))));
     REQUIRE(saveState(dir,full)&&loadState(dir,parsed)&&parsed.profiles==full.profiles);
     REQUIRE(parsed.tasks.size()==128&&parsed.dates==full.dates&&parsed.extras==full.extras);
-    // Damaging a byte inside the last profile recovers the previous v6.
+    // Damaging the last byte of a full desktop recovers the previous v6.
     {
         std::fstream file(live,std::ios::binary|std::ios::in|std::ios::out);
         file.seekp(-5,std::ios::end);
@@ -412,6 +416,149 @@ int main() {
     REQUIRE(saveState(dir,agenda)&&versionByte()==8&&loadState(dir,parsed));
     REQUIRE(parsed.stacks==agenda.stacks&&parsed.slot(1).visible&&!parsed.slot(2).visible);
     REQUIRE(parsed.extras.empty()&&parsed.profiles.empty());
+    REQUIRE(parsed.stacked(1)&&parsed.stacked(2)&&parsed.stacks.front().separated.empty());
+    // Preserve the raw v9 slots for migration before selecting one top page.
+    State split=agenda;
+    split.stacks[0].enabled=false;
+    split.slot(2)={true,true,L"另一屏",.375,.75};
+    REQUIRE(saveState(dir,split)&&versionByte()==9&&loadState(dir,parsed));
+    REQUIRE(parsed.capture(L"")==split.capture(L""));
+    REQUIRE(!parsed.stacked(1)&&parsed.groupOf(1)==0&&parsed.groupOf(2)==0);
+    // Alter the two new flags and repair the checksum. Reject invalid flags,
+    // truncated saved positions and an enabled group with two visible pages.
+    {
+        std::ifstream input(live,std::ios::binary);
+        using It=std::istreambuf_iterator<char>;
+        const std::vector<unsigned char> bytes(It{input},It{});
+        input.close();
+        REQUIRE(bytes.size()>6);
+        for(int offset:{6,5})for(int value:{1,255}){
+            auto invalid=bytes;
+            invalid[invalid.size()-offset]=static_cast<unsigned char>(value);
+            uint32_t hash=2166136261u;
+            for(size_t i=0;i<invalid.size()-sizeof(hash);++i)hash=(hash^invalid[i])*16777619u;
+            std::memcpy(invalid.data()+invalid.size()-sizeof(hash),&hash,sizeof(hash));
+            std::ofstream file(live,std::ios::binary|std::ios::trunc);
+            REQUIRE(file.write(reinterpret_cast<const char*>(invalid.data()),std::streamsize(invalid.size())));
+            file.close();
+            REQUIRE(loadState(dir,parsed)&&parsed.capture(L"")==agenda.capture(L""));
+        }
+    }
+    State joined=agenda;
+    joined.stacks[0].separated={split.slot(2),split.slot(1)};
+    REQUIRE(saveState(dir,joined)&&versionByte()==9&&loadState(dir,parsed));
+    REQUIRE(parsed.stacked(1)&&parsed.capture(L"")==joined.capture(L""));
+    State onlyProfile=agenda;
+    onlyProfile.profiles.push_back(split.capture(L"单独摆放"));
+    REQUIRE(saveState(dir,onlyProfile)&&versionByte()==9&&loadState(dir,parsed));
+    REQUIRE(parsed.stacked(1)&&parsed.profiles==onlyProfile.profiles);
+    onlyProfile.profiles[0]=joined.capture(L"已合并");
+    REQUIRE(saveState(dir,onlyProfile)&&versionByte()==9&&loadState(dir,parsed));
+    REQUIRE(parsed.profiles==onlyProfile.profiles);
+    onlyProfile.profiles[0].stacks[0].separated[0].y=-.5;
+    REQUIRE(!saveState(dir,onlyProfile));
+    joined.stacks[0].separated.pop_back();
+    REQUIRE(!saveState(dir,joined));
+    split.doubleWidth[1]=false;
+    REQUIRE(!saveState(dir,split)); // Both members still share a size.
+    // v10 stores removals by page order, not by card ID. Here page 0 is
+    // Tasks (card 2) and page 1 is Calendar (card 1).
+    State pinned=agenda;
+    pinned.stacks[0].enabled=false;
+    pinned.stacks[0].removed=1;
+    REQUIRE(saveState(dir,pinned)&&versionByte()==10&&loadState(dir,parsed));
+    REQUIRE(parsed.capture(L"")==pinned.capture(L""));
+    REQUIRE(!parsed.stacks[0].included(0)&&parsed.stacks[0].included(1)&&parsed.slot(1).visible);
+    State savedOnly=agenda;
+    savedOnly.profiles.push_back(pinned.capture(L"只留日历"));
+    REQUIRE(saveState(dir,savedOnly)&&versionByte()==10&&loadState(dir,parsed));
+    REQUIRE(parsed.capture(L"")==agenda.capture(L"")&&parsed.profiles==savedOnly.profiles);
+    savedOnly.profiles[0].stacks[0].removed=4;
+    REQUIRE(!saveState(dir,savedOnly)); // Bit outside the pair.
+    pinned.stacks[0].removed=3;
+    REQUIRE(!saveState(dir,pinned)); // Cannot show a removed page.
+    pinned.slot(1).visible=false;
+    REQUIRE(saveState(dir,pinned)&&versionByte()==10&&loadState(dir,parsed));
+    REQUIRE(parsed.capture(L"")==pinned.capture(L"")&&parsed.stacks[0].pageCount()==0);
+    pinned.stacks[0].removed=2;
+    REQUIRE(!saveState(dir,pinned)); // A remaining page must be the selected one.
+    pinned.stacks[0].removed=1;
+    pinned.slot(2).visible=true;
+    REQUIRE(!saveState(dir,pinned)); // A disabled stack cannot reveal a removed page.
+    // Global visibility and style are not part of named layouts. Only
+    // non-default values require v11 when no timer page exists.
+    State preferences=agenda;
+    const auto snapshot=preferences.capture(L"常用");
+    preferences.desktopHidden=true;
+    REQUIRE(preferences.anyVisible()&&preferences.capture(snapshot.name)==snapshot);
+    REQUIRE(saveState(dir,preferences)&&versionByte()==11&&loadState(dir,parsed));
+    REQUIRE(parsed.desktopHidden&&parsed.capture(snapshot.name)==snapshot);
+    preferences.desktopHidden=false;
+    preferences.tileInk[int(Kind::Clock)]=0;
+    REQUIRE(saveState(dir,preferences)&&versionByte()==11&&loadState(dir,parsed));
+    REQUIRE(!parsed.desktopHidden&&parsed.tileInk==preferences.tileInk&&parsed.tileGlass==State::inheritStyle);
+    preferences.tileInk=State::inheritStyle;
+    preferences.tileGlass[int(Kind::Weather)]=0;
+    REQUIRE(saveState(dir,preferences)&&versionByte()==11&&loadState(dir,parsed));
+    REQUIRE(parsed.tileInk==State::inheritStyle&&parsed.tileGlass==preferences.tileGlass);
+    preferences.desktopHidden=true;
+    preferences.tileGlass[int(Kind::System)]=100;
+    preferences.tileInk[int(Kind::Battery)]=2;
+    preferences.profiles={snapshot};
+    REQUIRE(saveState(dir,preferences)&&versionByte()==11&&loadState(dir,parsed));
+    parsed.apply(parsed.profiles.front());
+    REQUIRE(parsed.desktopHidden&&parsed.tileGlass==preferences.tileGlass&&parsed.tileInk==preferences.tileInk);
+    REQUIRE(parsed.capture(snapshot.name)==snapshot&&parsed.anyVisible());
+    for (int invalid : {-2,101,256}) {
+        State bad=preferences;
+        bad.tileGlass[0]=invalid;
+        REQUIRE(!saveState(dir,bad));
+    }
+    for (int invalid : {-2,3,256}) {
+        State bad=preferences;
+        bad.tileInk[0]=invalid;
+        REQUIRE(!saveState(dir,bad));
+    }
+    // A valid checksum cannot make malformed booleans or style values
+    // acceptable. Fall back to the previous weather override.
+    {
+        std::ifstream input(live,std::ios::binary);
+        using It=std::istreambuf_iterator<char>;
+        const std::vector<unsigned char> bytes(It{input},It{});
+        input.close();
+        REQUIRE(bytes.size()>19);
+        for(int offset:{19,18,17}){
+            auto damaged=bytes;
+            damaged[damaged.size()-offset]=254;
+            uint32_t hash=2166136261u;
+            for(size_t i=0;i<damaged.size()-sizeof(hash);++i)hash=(hash^damaged[i])*16777619u;
+            std::memcpy(damaged.data()+damaged.size()-sizeof(hash),&hash,sizeof(hash));
+            std::ofstream file(live,std::ios::binary|std::ios::trunc);
+            REQUIRE(file.write(reinterpret_cast<const char*>(damaged.data()),std::streamsize(damaged.size())));
+            file.close();
+            REQUIRE(loadState(dir,parsed)&&!parsed.desktopHidden&&parsed.tileGlass[int(Kind::Weather)]==0);
+        }
+    }
+    REQUIRE(saveState(dir,agenda)&&versionByte()==8&&loadState(dir,parsed));
+    REQUIRE(!parsed.desktopHidden&&parsed.tileGlass==State::inheritStyle&&parsed.tileInk==State::inheritStyle);
+
+    // An archived timer alone requires the new version. Its counter is
+    // separate from the page and never serialized here.
+    State timed=agenda;
+    timed.extras={systemCard,battery,{Kind::Clock,{false},false,true},
+                   {Kind::Weather,{false},true},{Kind::Clock,{true}}};
+    timed.slot(0).visible=false;
+    timed.stacks.push_back({{0,7,9},2,false});
+    REQUIRE(timed.countdownAt(9)&&acceptsStack(timed,{0,7,9}));
+    REQUIRE(!acceptsStack(timed,{0,9,7})&&!acceptsStack(timed,{0,7,8}));
+    REQUIRE(saveState(dir,timed)&&versionByte()==11&&loadState(dir,parsed));
+    REQUIRE(parsed.capture(L"")==timed.capture(L"")&&parsed.countdownAt(9));
+    State timerOnly=agenda;
+    timerOnly.profiles.push_back(timed.capture(L"倒计时"));
+    REQUIRE(saveState(dir,timerOnly)&&versionByte()==11&&loadState(dir,parsed));
+    REQUIRE(parsed.profiles==timerOnly.profiles&&!parsed.countdownAt(9));
+    timed.extras.back().digital=true;
+    REQUIRE(!saveState(dir,timed));
     agenda.stacks.clear();
     REQUIRE(saveState(dir,agenda)&&versionByte()==5&&loadState(dir,parsed)&&parsed.stacks.empty());
 
@@ -483,6 +630,19 @@ int main() {
             REQUIRE(loadState(dir,parsed)&&parsed.stacks==mixed.stacks);
         }
     }
+    // Full-length monitor names for live and remembered positions, plus
+    // the maximum shared task and date data, can exceed the v8 size limit.
+    full.profiles.clear();
+    full.stacks={{{3},0,false,false}};
+    for(int i=cardCount;i<maxCards;++i){
+        full.stacks[0].members.push_back(i);
+        full.extras[i-cardCount].city.front()=wchar_t(L'甲'+i);
+    }
+    full.stacks[0].separated.assign(full.stacks[0].members.size(),full.slot(3));
+    for(int i=0;i<maxProfiles;++i)
+        full.profiles.push_back(full.capture(std::wstring(maxProfileName,wchar_t(L'甲'+i))));
+    REQUIRE(saveState(dir,full)&&versionByte()==11&&loadState(dir,parsed)); // 24th slot needs v11.
+    REQUIRE(parsed.capture(L"")==full.capture(L"")&&parsed.profiles==full.profiles);
     mixed.stacks.clear();
     mixed.profiles.clear();
     REQUIRE(saveState(dir,mixed)&&versionByte()==7&&loadState(dir,parsed));

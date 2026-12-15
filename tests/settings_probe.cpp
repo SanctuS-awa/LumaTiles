@@ -22,7 +22,7 @@ constexpr PCWSTR cards[] = {L"LumaWidgets.Clock", L"LumaWidgets.Calendar",
     L"LumaWidgets.Tasks", L"LumaWidgets.Weather", L"LumaWidgets.Music",
     L"LumaWidgets.System.5", L"LumaWidgets.Battery.6", L"LumaWidgets.Clock.7", L"LumaWidgets.Weather.8"};
 constexpr int primary[]={0,1,3,5,4};
-constexpr int groupControls[]={200,201,208,239,213};
+constexpr int stackCount=4;
 constexpr unsigned clockBit=1,agendaBit=2,weatherBit=4,devicesBit=8,musicBit=16;
 constexpr unsigned initialGroups=clockBit|agendaBit|weatherBit|musicBit;
 constexpr unsigned allGroups=initialGroups|devicesBit;
@@ -36,7 +36,10 @@ constexpr int quit = 7, done = 1113, zoom = 1253;
 constexpr int taskTint = 216;
 constexpr int general=1300,catalog=1301,profiles=1302,sizes=1303,dates=1304;
 constexpr int finishEditing=1305,widthChoice=1310;
-constexpr int libraryId=5000,groupId=5100,layoutName=5050,layoutSave=5051;
+constexpr int detailRow=1400,clockTimer=1405,loginStart=1406,detailBack=1410,detailShown=1411,detailStack=1412;
+constexpr int compact=1413,expanded=1414,undoLayout=1416,tileGlass=1420,followGlass=1421,tileInk=1422;
+constexpr int weatherSettings=244,detailAction=1415,detailClock=1430,weatherInfo=1444,previousClock=5144;
+constexpr int libraryId=5000,groupId=5100,changePage=5140,layoutName=5050,layoutSave=5051;
 constexpr auto libraryClass=L"LumaTiles.Library";
 constexpr int dateGrid = 1320, datePrevious = 1321, dateNext = 1322, dateToday = 1323;
 constexpr int dateTitle = 1324, dateSave = 1325, dateCancel = 1326, dateList = 1327;
@@ -55,7 +58,8 @@ void check(bool ok, const char* reason) {
 struct Child {
     HANDLE process{};
     DWORD pid{};
-    Child(const fs::path& exe, const fs::path& dir, bool openSettings = true) {
+    fs::path folder;
+    Child(const fs::path& exe, const fs::path& dir, bool openSettings = true):folder(dir) {
         std::wstring command = L"\"" + exe.wstring() + L"\" \"--data-dir=" +
                                dir.wstring() + L"\" --test --defer-weather";
         if(openSettings)command += L" --settings";
@@ -172,11 +176,20 @@ struct Child {
                 FindWindowExW(host,nullptr,libraryClass,nullptr)==library,"editor is not embedded in settings");
             check(bool(IsWindowVisible(GetDlgItem(library,layoutName)))==(selected==profiles),"profile edit visibility");
             check(bool(IsWindowVisible(GetDlgItem(library,layoutSave)))==(selected==profiles),"profile save visibility");
-            for(int i=0;i<int(std::size(groupControls));++i){
+            widgets::State state;
+            check(widgets::loadState(folder,state)&&state.stacks.size()==stackCount,"load pairing preferences");
+            for(int i=0;i<stackCount;++i){
                 const HWND w=GetDlgItem(library,groupId+i);
-                check(owns(w)&&IsWindowEnabled(w)&&bool(IsWindowVisible(w))==(selected==catalog),"group visibility switch");
-                check(send(w,BM_GETCHECK)==send(GetDlgItem(host,groupControls[i]),BM_GETCHECK),"group state in both panes");
+                check(owns(w)&&IsWindowEnabled(w)&&bool(IsWindowVisible(w))==(selected==catalog),"stacking switch");
+                const auto& group=state.stacks[i];
+                check(send(w,BM_GETCHECK)==(group.enabled?BST_CHECKED:BST_UNCHECKED),"pairing preference");
+                const auto button=GetDlgItem(library,changePage+i);
+                if(i==2)check(!button,"weather already has page arrows");
+                else check(owns(button)&&bool(IsWindowVisible(button))==
+                    (selected==catalog&&(!group.enabled||group.pageCount()<2||group.hasCountdown())),
+                    "fixed page selector visibility");
             }
+            check(!GetDlgItem(library,groupId+stackCount),"music has no stack switch");
             for(int id:{5122,5123,5128}){
                 const HWND w=GetDlgItem(library,id);
                 check(owns(w)&&bool(IsWindowVisible(w))==(selected==catalog),"fixed weather controls");
@@ -298,8 +311,9 @@ struct Child {
                                 1230, lightTheme, 1232, 1240, purple, 1242, 1243, 1244, 1245, 1246, 1247});
         verify(dockPage, {5, dockScale, 30, 31, 32, dockPreview, hideDock});
         verify(pinsPage, {3, 4, listId, up, down, unpin});
-        verify(widgetsPage, {general, catalog, profiles, sizes, dates, 240, 95, 200, 201, 239, 203, 204, 205, 206, 208, 209, 212, 213, 214,
-                             215, 216, 217, 218, 219, 220, 221, 300, 301, 302, widgetScale, 1110, 1111, 1112});
+        verify(widgetsPage, {general, catalog, profiles, sizes, dates, 240, 95, 200, 201, 239, 203, 204, 205, 206, 208, 209, loginStart,
+                             213, 214, 215, 216, 217, 218, 219, 220, 221, 300, 301, 302, widgetScale, 1110, 1111, clockTimer,
+                             detailRow, detailRow+1, detailRow+2, detailRow+3, detailRow+4});
         // The isolated fixture never selects a city or starts forecast requests.
         for (int id : {210, 211}) {
             HWND w = GetDlgItem(panel, id);
@@ -445,13 +459,184 @@ void printSettings(const Child& app,const fs::path& file){
     note("PASS printed owned settings HWND "+file.filename().string());
 }
 
+void exerciseStackVisibility(const Child& app){
+    // Start from the visible analog clock. Visit both real settings panes so
+    // one checkbox can never accidentally stand in for the other.
+    auto verify=[&](bool stacked,bool visible,bool digital){
+        app.until("clock switches and windows agree",[&]{
+            widgets::State s;
+            if(!widgets::loadState(app.folder,s)||s.stacks.size()!=stackCount||s.stacked(0)!=stacked)return false;
+            const bool first=visible&&!digital,second=visible&&digital;
+            return s.stacks[0].active==int(digital)&&s.stacks[0].pageCount()==2&&
+                   s.slot(0).visible==first&&s.slot(7).visible==second&&
+                   bool(app.window(cardClass,cards[0]))==first&&bool(app.window(cardClass,cards[7]))==second;
+        });
+    };
+    auto setStack=[&](bool stacked,bool visible,bool digital){
+        app.pane(catalog);
+        auto w=GetDlgItem(app.control(libraryId),groupId);
+        app.send(w,BM_CLICK);
+        verify(stacked,visible,digital);
+        check(app.send(w,BM_GETCHECK)==(stacked?BST_CHECKED:BST_UNCHECKED),"stack switch did not update");
+        app.pane(general);
+        check(app.send(app.control(200),BM_GETCHECK)==(visible?BST_CHECKED:BST_UNCHECKED),"pairing altered clock visibility");
+    };
+    setStack(false,true,false);
+    app.pane(catalog);
+    const auto button=GetDlgItem(app.control(libraryId),changePage);
+    check(IsWindowVisible(button)&&IsWindowEnabled(button),"pinned clock selector unavailable");
+    app.send(button,BM_CLICK);
+    verify(false,true,true);
+    app.pane(general);
+    app.click(200);
+    verify(false,false,true);
+    check(app.send(app.control(200),BM_GETCHECK)==BST_UNCHECKED,"hidden clock still checked");
+    setStack(true,false,true);
+    setStack(false,false,true);
+    app.click(200);
+    verify(false,true,true);
+    setStack(true,true,true);
+    app.click(1110);
+    verify(true,true,false);
+    note("PASS independent visibility and pairing controls in General and Smart Stacks");
+}
+
+void exerciseDetails(const Child& app,bool shots){
+    const auto host=app.window(settingsClass);
+    auto expectWeather=[&](const char* message,auto predicate){
+        app.until(message,[&]{
+            widgets::State state;
+            return widgets::loadState(app.folder,state)&&state.stacks.size()==stackCount&&predicate(state);
+        });
+    };
+    for(int i:{0,1,3,4}){
+        app.click(detailRow+i);
+        check(app.window(settingsClass)==host&&app.control(detailBack)&&app.visibleControl(detailShown),
+              "component detail should remain inside Settings");
+        app.click(detailBack);
+        check(app.send(app.control(general),BM_GETCHECK)==BST_CHECKED,"detail did not return to General");
+    }
+    app.click(detailRow+2);
+    check(app.control(detailAction)&&app.control(weatherInfo),"missing weather actions inside detail");
+    app.click(detailBack);
+    app.navigate(appearancePage);
+    check(app.send(app.control(search),WM_SETTEXT,0,LPARAM(L"开机自启"))!=0,"look up login preference");
+    app.key(search,VK_RETURN);
+    app.until("startup search opens General with isolated switch disabled",[&]{
+        const auto login=GetDlgItem(host,loginStart);
+        return IsWindowVisible(login)&&!IsWindowEnabled(login)&&
+               app.send(app.control(general),BM_GETCHECK)==BST_CHECKED;
+    });
+    note("PASS startup preference is searchable and isolated tests cannot edit it");
+    app.navigate(appearancePage);
+    // Route the real menu command through the weather HWND owned by this
+    // fixture. Keep the city field empty so the test makes no requests.
+    app.send(app.window(cardClass,cards[3]),WM_COMMAND,weatherSettings);
+    app.until("weather menu routes directly to its settings",[&]{
+        return host==app.window(settingsClass)&&IsWindowVisible(GetDlgItem(host,weatherInfo))&&
+               IsWindowVisible(GetDlgItem(host,detailAction))&&!app.window(L"#32770");
+    });
+    note("PASS weather menu opens the weather detail in place without a city dialog");
+    check(app.send(app.control(detailShown),BM_GETCHECK)==BST_CHECKED&&
+          app.send(app.control(detailStack),BM_GETCHECK)==BST_CHECKED&&
+          app.send(app.control(expanded),BM_GETCHECK)==BST_CHECKED,"initial weather detail state");
+    if(shots)corners(app,app.folder/L"weather-detail.png");
+    app.click(detailShown);
+    expectWeather("hide only weather in detail",[&](const widgets::State& s){
+        return !s.slot(3).visible&&!s.slot(8).visible&&s.slot(0).visible&&s.slot(4).visible&&
+            s.stacked(3)&&!app.window(cardClass,cards[3])&&!app.window(cardClass,cards[8]);
+    });
+    app.click(detailShown);
+    app.click(detailStack);
+    expectWeather("disable weather stacking without a second card",[&](const widgets::State& s){
+        return !s.stacked(3)&&s.slot(3).visible&&!s.slot(8).visible&&
+               app.window(cardClass,cards[3])&&!app.window(cardClass,cards[8]);
+    });
+    app.click(detailStack);
+    app.slider(tileGlass,0,100,100);
+    app.setByKey(tileGlass,VK_HOME,0);
+    app.click(tileInk+2);
+    expectWeather("weather material and ink do not affect other widgets",[](const widgets::State& s){
+        return s.stacked(3)&&s.tileGlass[3]==0&&s.tileInk[3]==1&&s.inkMode==0&&
+            s.tileGlass[0]==-1&&s.tileInk[0]==-1;
+    });
+    app.click(followGlass);
+    app.click(tileInk);
+    expectWeather("weather follows the global material and ink again",[](const widgets::State& s){
+        return s.tileGlass==widgets::State::inheritStyle&&s.tileInk==widgets::State::inheritStyle;
+    });
+    app.click(compact);
+    expectWeather("resize the whole weather group in one place",[](const widgets::State& s){
+        return !s.wideAt(3)&&!s.wideAt(8);
+    });
+    app.click(detailBack);
+    app.click(undoLayout);
+    expectWeather("undo restores both weather widths",[](const widgets::State& s){
+        return s.wideAt(3)&&s.wideAt(8)&&s.stacked(3)&&s.slot(3).visible;
+    });
+    note("PASS all five detail pages, weather visibility, stacking, local material and ink, resize and undo");
+}
+
+void exerciseClockTimer(const Child& app,bool shots){
+    auto expectPage=[&](const char* what,int page,bool stacked){
+        app.until(what,[&]{
+            widgets::State s;
+            if(!widgets::loadState(app.folder,s)||s.stacks.size()!=stackCount)return false;
+            const auto& group=s.stacks.front();
+            if(!group.hasCountdown()||group.pageCount()!=3||group.enabled!=stacked||group.active!=page)
+                return false;
+            for(int p=0;p<3;++p){
+                const int index=group.members[p];
+                const auto title=std::wstring(cards[0])+(index?L"."+std::to_wstring(index):L"");
+                const auto w=app.window(cardClass,title.c_str());
+                if(s.countdownAt(index)!=(p==2)||s.wideAt(index)||s.slot(index).visible!=(p==page)||
+                   bool(w)!=(p==page))return false;
+                if(p==page&&p==2&&!GetPropW(w,L"CountdownSeconds"))return false;
+            }
+            return true;
+        });
+    };
+    app.click(clockTimer);
+    expectPage("enable countdown as the third clock page",2,true);
+    app.pane(catalog);
+    const auto library=app.control(libraryId);
+    if(shots)corners(app,app.folder/L"time-group.png");
+    auto change=[&](int id){
+        const auto button=GetDlgItem(library,id);
+        check(app.owns(button)&&IsWindowVisible(button)&&IsWindowEnabled(button),"missing time group control");
+        app.send(button,BM_CLICK);
+    };
+    change(previousClock);
+    expectPage("countdown to digital clock",1,true);
+    change(changePage);
+    expectPage("digital clock to countdown",2,true);
+    change(groupId);
+    expectPage("pin countdown without opening a second clock",2,false);
+    app.pane(general);
+    app.click(detailRow);
+    app.click(detailClock);
+    expectPage("choose analog clock inside the time detail",0,false);
+    app.click(detailStack);
+    expectPage("re-enable the three-page clock stack",0,true);
+    app.click(detailBack);
+    note("PASS countdown shares one square with both clock faces, switches in settings and can stay pinned");
+}
+
 void exerciseLibrary(const Child& app,const fs::path& dir,bool shots,bool print=false){
     auto host=app.window(settingsClass);
+    const auto clockWindow=app.window(cardClass,cards[0]);
     app.click(240);
-    app.until("editor in the same settings window",[&]{
-        return app.window(settingsClass)==host&&IsWindowVisible(GetDlgItem(host,libraryId))&&
-            app.send(app.control(catalog),BM_GETCHECK)==BST_CHECKED;
+    app.until("edit desktop in place from General",[&]{
+        return app.window(settingsClass)==host&&!IsWindowVisible(GetDlgItem(host,libraryId))&&
+            app.send(app.control(general),BM_GETCHECK)==BST_CHECKED&&
+            app.owns(clockWindow)&&GetPropW(clockWindow,L"WidgetEditing");
     });
+    app.click(240);
+    app.until("finish editing in place",[&]{
+        return !GetPropW(clockWindow,L"WidgetEditing")&&app.window(settingsClass)==host;
+    });
+    note("PASS desktop editing starts and finishes directly in General");
+    app.pane(catalog);
     check(!app.window(libraryClass,nullptr,nullptr,false),"fixed stacks spawned a floating editor");
     const auto library=app.control(libraryId);
     auto capture=[&](PCWSTR name){
@@ -459,14 +644,12 @@ void exerciseLibrary(const Child& app,const fs::path& dir,bool shots,bool print=
         if(print){Sleep(480);printSettings(app,dir/name);}
         else corners(app,dir/name);
     };
-    app.pane(catalog);
     capture(L"library.png");
     app.pane(profiles);
     const auto field=GetDlgItem(library,layoutName);
     check(app.owns(field)&&app.send(field,EM_GETLIMITTEXT)==widgets::maxProfileName,"layout name field");
     constexpr auto name=L"日常桌面";
     check(app.send(field,WM_SETTEXT,0,LPARAM(name))!=0,"enter layout name");
-    const auto clockWindow=app.window(cardClass,cards[0]);
     app.until("desktop enters edit mode",[&]{return app.owns(clockWindow)&&GetPropW(clockWindow,L"WidgetEditing");});
     app.click(1114);
     app.until("minimized settings retain the draft field",[&]{
@@ -491,14 +674,38 @@ void exerciseLibrary(const Child& app,const fs::path& dir,bool shots,bool print=
                state.profiles.back()==state.capture(name)&&app.send(field,WM_GETTEXTLENGTH)==0;
     });
     capture(L"layouts.png");
+    // A duplicate cannot be silently discarded by Done. The user can
+    // correct it and navigate away without losing the unsaved text.
+    widgets::State saved;
+    check(widgets::loadState(dir,saved),"load saved layout list");
+    check(app.send(field,WM_SETTEXT,0,LPARAM(name))!=0,"set duplicate layout name");
+    app.click(finishEditing);
+    check(app.owns(field)&&IsWindowVisible(field)&&app.send(field,WM_GETTEXTLENGTH)>0,
+          "Done discarded an invalid layout name");
+    constexpr auto nextName=L"工作桌面";
+    check(app.send(field,WM_SETTEXT,0,LPARAM(nextName))!=0,"change draft after duplicate");
+    app.pane(general);
+    check(app.send(app.control(search),WM_SETTEXT,0,LPARAM(L"保存布局"))!=0,"look up Save Layout");
+    app.key(search,VK_RETURN);
+    app.until("search for Save Layout reaches My Layouts",[&]{
+        return app.send(app.control(profiles),BM_GETCHECK)==BST_CHECKED&&
+               IsWindowVisible(GetDlgItem(host,libraryId));
+    });
+    const auto restoredField=GetDlgItem(app.control(libraryId),layoutName);
+    check(app.send(restoredField,WM_GETTEXT,std::size(draft),LPARAM(draft))>0&&!wcscmp(draft,nextName),
+          "lost profile draft after leaving the embedded editor");
+    note("PASS searching for Save Layout reaches the correct tab with the original draft");
     app.click(finishEditing);
     app.until("Done returns to the general widget pane",[&]{
-        return app.window(settingsClass)==host&&!app.owns(library)&&
+        widgets::State result;
+        return app.window(settingsClass)==host&&!app.owns(restoredField)&&
             !app.window(libraryClass,nullptr,nullptr,false)&&
-            app.send(app.control(general),BM_GETCHECK)==BST_CHECKED&&IsWindowVisible(GetDlgItem(host,240));
+            app.send(app.control(general),BM_GETCHECK)==BST_CHECKED&&IsWindowVisible(GetDlgItem(host,240))&&
+            widgets::loadState(dir,result)&&result.profiles.size()==saved.profiles.size()+1&&
+            result.profiles.back()==result.capture(nextName);
     });
     app.verifyPage(widgetsPage);
-    note("PASS fixed group controls, no custom stack controls, retained draft, Enter save and Done in one settings window");
+    note("PASS Enter saves once, Done rejects duplicate names, retains the draft across tabs and saves before leaving");
 }
 
 void libraryOnly(const fs::path& exe,const fs::path& dir){
@@ -510,6 +717,8 @@ void libraryOnly(const fs::path& exe,const fs::path& dir){
     check(widgets::saveState(dir,seed),"seed gallery test");
     Child app(exe,dir);
     app.ready();
+    app.verifyPage(widgetsPage);
+    app.navigate(appearancePage);
     app.click(lightTheme);
     app.navigate(widgetsPage);
     exerciseLibrary(app,dir,true,true);
@@ -597,6 +806,14 @@ Events exerciseDates(const Child& app,const fs::path& dir,bool shots) {
     title(L"　 ");
     check(!IsWindowEnabled(app.visibleControl(dateSave)),"blank event title accepted");
     title(first.title.c_str());
+    const auto searchField=app.control(search);
+    check(app.send(searchField,WM_SETTEXT,0,LPARAM(L"事件"))!=0,"start search during date edit");
+    app.key(search,VK_ESCAPE);
+    app.until("Escape in search preserves date draft",[&]{
+        wchar_t text[widgets::maxDateTitle+1]{};
+        return app.send(searchField,WM_GETTEXTLENGTH)==0&&
+            app.send(edit,WM_GETTEXT,std::size(text),LPARAM(text))>0&&first.title==text;
+    });
     app.click(dateSave);
     verifyDates(app,dir,{first});
     title(first.title.c_str());
@@ -648,12 +865,16 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     check(dock::save(dir.wstring(), seed) && widgets::saveState(dir, initial), "seed private settings");
     Child app(exe, dir);
     app.ready();
-    app.verifyPage(appearancePage);
+    app.verifyPage(widgetsPage);
+    check(app.send(app.control(general),BM_GETCHECK)==BST_CHECKED,"general widgets should open first");
     HWND original = app.window(settingsClass);
     check(app.send(original,WM_GETICON,ICON_SMALL)!=0,"missing settings icon at monitor DPI");
     note("PASS settings window has a small icon");
-    if(shots)app.click(lightTheme);
-    app.navigate(widgetsPage);
+    if(shots){
+        app.navigate(appearancePage);
+        app.click(lightTheme);
+        app.navigate(widgetsPage);
+    }
     corners(app,shots?dir/L"widgets.png":fs::path{});
     app.click(zoom);
     corners(app,shots?dir/L"zoom.png":fs::path{});
@@ -667,9 +888,11 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     app.closeSettings();
     Child(exe, dir).exited();
     app.ready();
+    app.verifyPage(appearancePage);
     app.closeSettings();
     app.openFromTray();
-    note("PASS singleton, close settings without quitting, reopen via --settings and tray click");
+    app.verifyPage(appearancePage);
+    note("PASS first launch opens widgets, --settings and tray keep the most recently used section");
     check(PostMessageW(app.window(settingsClass),WM_KEYDOWN,VK_ESCAPE,0)!=FALSE,"send Escape");
     app.until("Escape closes settings",[&]{return !app.window(settingsClass);});
     app.send(app.dockWindow(),WM_COMMAND,100);
@@ -821,9 +1044,10 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     app.pins(2);
     check(fs::is_regular_file(exe) && fs::is_regular_file(seed.paths[3]), "pins leave files intact");
 
-    auto visible = [&](const Child& child, unsigned mask) {
+    auto visible = [&](const Child& child, unsigned mask,bool hidden=false) {
         widgets::State state;
-        if (!widgets::loadState(dir, state)||state.stacks.size()!=4||state.extras.size()!=4)return false;
+        if (!widgets::loadState(dir, state)||state.stacks.size()!=4||state.extras.size()!=4||
+            state.desktopHidden!=hidden)return false;
         std::array<bool,std::size(cards)> live{};
         for(int k=0;k<int(std::size(primary));++k){
             const int index=primary[k],g=state.stackOf(index);
@@ -834,7 +1058,7 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
         for(int i=0;i<int(live.size());++i){
             const bool expected=live[i];
             if (state.slot(i).visible != expected ||
-                (child.window(cardClass, cards[i]) != nullptr) != expected) return false;
+                (child.window(cardClass, cards[i]) != nullptr) != (expected&&!hidden)) return false;
         }
         return true;
     };
@@ -866,6 +1090,7 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     expectVisibility(false);
     note("PASS hidden Dock restored through tray, fixed groups retained");
     app.navigate(widgetsPage);
+    exerciseDetails(app,shots);
     app.pane(sizes);
     Widths expected={true,true,false};
     verifyWidths(app,dir,expected);
@@ -909,18 +1134,36 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
         return !app.owns(input)&&app.window(settingsClass);
     });
     note("PASS settings restores a hidden reminder card for inline input and allows cancel");
-    app.click(1112);
+    if(const auto reminder=app.window(cardClass,cards[2])){
+        check(!IsWindowVisible(GetDlgItem(app.window(settingsClass),1112)),
+              "calendar shortcut visible while the reminder page is on top");
+        app.send(reminder,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),0);
+    }
     app.until("calendar returns to front", [&]{return app.window(cardClass,cards[1])&&!app.window(cardClass,cards[2]);});
+    app.click(1112);
     app.click(239);
     app.until("enable both device pages via one switch", [&]{return visible(app,allGroups);});
     app.click(204);
-    app.until("hide all", [&] { return visible(app, 0); });
+    app.until("temporarily hide all groups including weather",[&]{return visible(app,allGroups,true);});
+    check(!IsWindowEnabled(app.visibleControl(209)),"hidden weather still accepts city input");
+    app.click(detailRow+2);
+    check(!IsWindowEnabled(app.visibleControl(detailAction)),"hidden weather detail still accepts city input");
+    app.click(detailBack);
     app.click(204);
-    app.until("show all", [&] { return visible(app, allGroups); });
-    app.click(213);
-    app.until("hide only music", [&] { return visible(app, allGroups&~musicBit); });
+    app.until("restore weather and enable city input",[&]{return visible(app,allGroups)&&IsWindowEnabled(app.visibleControl(209));});
+    note("PASS weather controls reflect temporary desktop visibility");
     app.click(208);
-    app.until("hide weather", [&] { return visible(app, clockBit|agendaBit|devicesBit); });
+    app.until("hide weather individually", [&] { return visible(app,allGroups&~weatherBit); });
+    app.click(204);
+    app.until("temporarily hide only visible windows",[&]{return visible(app,allGroups&~weatherBit,true);});
+    for(int id:{200,201,208,213,239})
+        check(app.send(app.visibleControl(id),BM_GETCHECK)==(id==208?BST_UNCHECKED:BST_CHECKED),
+              "temporary hide changed the group switch");
+    app.click(204);
+    app.until("restore without resurrecting hidden weather",[&]{return visible(app,allGroups&~weatherBit);});
+    note("PASS temporary hiding preserves every group preference and restores the same cards");
+    app.click(213);
+    app.until("hide music while weather stays hidden", [&] { return visible(app, clockBit|agendaBit|devicesBit); });
     app.click(201);
     app.until("hide agenda", [&] { return visible(app, clockBit|devicesBit); });
     note("PASS fixed group visibility, disk and actual windows agree");
@@ -957,7 +1200,8 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
 
     Child restarted(exe, dir);
     restarted.ready();
-    restarted.verifyPage(appearancePage);
+    restarted.verifyPage(widgetsPage);
+    restarted.navigate(appearancePage);
     restarted.verifyMode(2);
     restarted.verifyColors();
     restarted.slider(glass,0,100,37);
@@ -998,7 +1242,9 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     });
     restarted.navigate(widgetsPage);
     restarted.pane(general);
+    exerciseStackVisibility(restarted);
     exerciseLibrary(restarted,dir,shots);
+    exerciseClockTimer(restarted,shots);
     restarted.send(restarted.dockWindow(), WM_CLOSE);
     restarted.exited();
     note("PASS restart retained both configurations and order, clean shutdown");

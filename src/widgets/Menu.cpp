@@ -4,16 +4,20 @@ namespace widgets {
 void Card::command(int cmd,int task,HWND owner){
     auto& a=*app;auto& s=a.state;
     if(a.modal)return;
+    if(cmd==UndoLayout){a.undoLayout();return;}
+    if(cmd==WeatherSettings){PostMessageW(a.dock,WM_COMMAND,WeatherSettings,0);return;}
     if(cmd==EditDesktop){a.beginEditing();return;}
-    if(cmd==HideGroup){if(s.slot(index).visible)a.toggleGroup(index);return;}
+    if(cmd==HideCard){a.hideCard(index);return;}
     if(cmd==ChangeWidth){a.resizeWidget(index);return;}
     if(cmd>=20 && cmd<=22){PostMessageW(a.dock,WM_COMMAND,cmd,0);return;}
     if(cmd==OpenSettings||cmd==OpenMaterial){PostMessageW(a.dock,WM_COMMAND,cmd,0);return;}
     if(cmd==Show){a.raise(owner);return;}
     if(cmd==Reset){
+        a.rememberLayout(s.capture(L""));
         State defaults;
         useFixedStacks(defaults);
         s.zoom=defaults.zoom;s.locked=false;
+        for(auto& group:s.stacks){group.separated.clear();group.removed=0;}
         for(auto& c:a.cards){
             auto& slot=s.slot(c.index);
             slot={};
@@ -25,23 +29,23 @@ void Card::command(int cmd,int task,HWND owner){
     }
     if(cmd==Refresh){PostMessageW(a.dock,WM_COMMAND,8,0);return;}
     if(cmd==ToggleAll){
-        const bool any=s.anyVisible();
-        for(auto& c:a.cards)s.slot(c.index).visible=!any;
-        a.refreshAll(false);
-        if(!any)a.resolveOverlaps(true);
-        a.save();return;
+        if(s.anyVisible()||s.desktopHidden)a.setDesktopHidden(!s.desktopHidden);
+        return;
     }
     if(cmd==Focus){
+        if(id==3)return;
         SetForegroundWindow(hwnd);SetFocus(hwnd);keyMode=true;
-        view.focus=id==0?ToggleClock:id==1?Today:id==3?WeatherCity:
+        view.focus=view.countdown?TimerToggle:id==0?ToggleClock:id==1?Today:
             id==4?(view.music.track.canToggle?MusicPlay:MusicLyrics):Add;
         dirty=true;return;
     }
     if(cmd==ToggleDisplay){
-        if(id==0&&!a.cycleStack(index,1)){digital()=!digital();a.clock();dirty=true;a.save();}
+        if(id==0&&!a.cycleStack(index,1)&&s.groupOf(index)<0){
+            digital()=!digital();a.clock();dirty=true;a.save();
+        }
         return;
     }
-    if(cmd>=ChooseCity && cmd<=WeatherInfo){
+    if(cmd==UpdateWeather||cmd==WeatherInfo){
         (id==3?weather:a.cards[a.activeCard(3)].weather).command(a,cmd,owner);return;
     }
     if(cmd==MusicOptions||cmd==MusicOnline){a.music.action(a,cmd,owner);return;}
@@ -95,14 +99,15 @@ void App::addMenu(HMENU parent){
     auto m=sub(parent,L"桌面小组件(&G)");
     auto& s=state;
     add(m,ShowCard,L"时钟(&1)",shown(0));
-    add(m,ShowCard+1,L"日历与提醒事项(&2)",shown(1));
+    add(m,ShowCard+1,(std::wstring(displayTitle(1,L"日历与提醒事项"))+L"(&2)").c_str(),shown(1));
     add(m,ShowWeather,L"多城市天气(&3)",shown(3));
-    if(cards.size()>5)add(m,ShowDevices,L"系统状态与电池(&4)",shown(5));
+    if(cards.size()>5)add(m,ShowDevices,(std::wstring(displayTitle(5,L"系统状态与电池"))+L"(&4)").c_str(),shown(5));
     add(m,ShowMusic,L"网易云音乐(&5)",shown(4));
     const bool any=s.anyVisible();
     split(m);
-    if(any)add(m,Show,L"临时显示在前台");
-    add(m,ToggleAll,any?L"全部隐藏(&A)":L"全部显示(&A)");
+    if(any&&!s.desktopHidden)add(m,Show,L"临时置前");
+    if(any||s.desktopHidden)add(m,ToggleAll,s.desktopHidden?L"恢复显示(&A)":L"暂时隐藏(&A)");
+    if(!undoLayouts.empty())add(m,UndoLayout,L"撤销布局更改");
     auto ink=sub(m,L"文字颜色");
     add(ink,Ink,L"自动",s.inkMode==0);add(ink,Ink+1,L"深色",s.inkMode==1);add(ink,Ink+2,L"浅色",s.inkMode==2);
     auto zoom=sub(m,(L"显示大小（"+std::to_wstring(s.zoom)+L"%）").c_str());
@@ -117,6 +122,7 @@ void App::addMenu(HMENU parent){
 bool App::handle(int action){
     if(!awake || modal)return false;
     if(action==EditDesktop){beginEditing();return true;}
+    if(action==UndoLayout){undoLayout();return true;}
     if((action>=ShowCard && action<=ShowWeather)||action==ShowMusic||action==ShowDevices||(action>=Ink && action<=Ink+2)||(action>=Size && action<=Size+2)){
         cards[0].command(action);return true;
     }
@@ -124,6 +130,11 @@ bool App::handle(int action){
 }
 void App::settingsCommand(int action,HWND owner){
     if(!awake || modal || locked || !IsWindow(owner))return;
+    if(action==ChooseCity||action==ClearCity){
+        const int selected=activeCard(int(Kind::Weather));
+        if(selected<int(cards.size()))cards[selected].weather.command(*this,action,owner);
+        return;
+    }
     cards[0].command(action,-1,owner);
 }
 void Card::menu(POINT p,int task){
@@ -138,24 +149,22 @@ void Card::menu(POINT p,int task){
             add(m,EditItem,L"编辑提醒事项…");add(m,RemoveItem,L"删除这条提醒…");
         }
         add(m,AddItem,L"添加提醒事项…");
-    }else if(id==0)add(m,ToggleDisplay,digital()?L"切换为表盘":L"切换为数字时钟");
+    }else if(id==0&&s.stacked(index))add(m,ToggleDisplay,L"切换到下一页");
     else if(id==1)add(m,Today,L"回到本月");
     else if(id==4){
         add(m,MusicOptions,L"歌词选项…");
         add(m,MusicOnline,L"在线匹配歌词",s.musicOnline);
     }else if(id==3){
-        add(m,ChooseCity,city().empty()?L"选择城市…":L"更换城市…");
-        if(!city().empty()){
+        if(!city().empty())
             AppendMenuW(m,MF_STRING|(view.weather.loading?MF_GRAYED:0),UpdateWeather,L"刷新天气");
-            add(m,ClearCity,L"清除城市");
-        }
         add(m,WeatherInfo,L"天气数据 · Open-Meteo");
     }
     split(m);
-    add(m,OpenSettings,L"LumaTiles 设置…(&S)");
+    if(id==3)add(m,WeatherSettings,L"天气设置…(&S)");
+    else add(m,OpenSettings,L"LumaTiles 设置…(&S)");
     if(resizable(view.kind))add(m,ChangeWidth,wideFlag()?L"切换为 1 × 1":L"切换为 1 × 2");
-    add(m,HideGroup,s.stackOf(index)>=0?L"隐藏整组":L"隐藏此组件");
-    if(id<cardCount)add(m,Focus,L"键盘操作");
+    add(m,HideCard,L"隐藏此组件");
+    if(id<cardCount&&id!=3&&(id!=0||s.stacked(index)||view.countdown))add(m,Focus,L"键盘操作");
     a.addMaterialMenu(m);
     a.addMenu(m);
     add(m,Refresh,L"刷新壁纸");
@@ -169,7 +178,7 @@ void Card::menu(POINT p,int task){
     if(selected==Today)activate(Today);
     else if(selected==7)PostMessageW(a.dock,WM_CLOSE,0,0);
     else if(selected)command(selected,task);
-    if(selected==OpenSettings||selected==OpenMaterial||selected==EditDesktop)returnFocus=nullptr;
+    if(selected==OpenSettings||selected==WeatherSettings||selected==OpenMaterial||selected==EditDesktop)returnFocus=nullptr;
     else if(!keyMode&&!edit)restoreFocus();
 }
 void Card::restoreFocus(){

@@ -45,7 +45,7 @@ void App::refreshAll(bool reload,int resizing){
     if(reload)resolveOverlaps(false);
     const HWND after=preview?HWND_TOP:luma::desktop::anchor();
     for(auto& c:cards){
-        if(!state.slot(c.index).visible || locked || c.monitor==fullscreen){
+        if(state.desktopHidden || !state.slot(c.index).visible || locked || c.monitor==fullscreen){
             c.elastic.reset();
             c.depth.reset();
             c.condensation.reset();
@@ -57,7 +57,7 @@ void App::refreshAll(bool reload,int resizing){
         }
     }
     std::erase_if(backgrounds,[this](const auto& p){
-        for(const auto& c:cards)if(c.monitor==p.first && state.slot(c.index).visible)return false;
+        for(const auto& c:cards)if(!state.desktopHidden&&c.monitor==p.first && state.slot(c.index).visible)return false;
         return true;
     });
     clock();
@@ -79,6 +79,7 @@ void App::setZoom(int percent){
         notifyPreferences();
         return;
     }
+    rememberLayout(prior);
     save();
 }
 void App::setWide(Kind kind,bool wideCard){
@@ -97,6 +98,7 @@ void App::setWide(Kind kind,bool wideCard){
         notifyPreferences();
         return;
     }
+    rememberLayout(prior);
     save();
 }
 void App::restoreDesktop(bool settled){
@@ -127,7 +129,7 @@ void App::restoreDesktop(bool settled){
     raised=false;
     const HWND after=luma::desktop::insertAfter(desktop);
     for(auto& c:cards){
-        if(!state.slot(c.index).visible||c.monitor==fullscreen||c.held||c.edit||c.keyMode)continue;
+        if(state.desktopHidden||!state.slot(c.index).visible||c.monitor==fullscreen||c.held||c.edit||c.keyMode)continue;
         if(IsIconic(c.hwnd))ShowWindow(c.hwnd,SW_SHOWNOACTIVATE);
         SetWindowPos(c.hwnd,after,0,0,0,0,stackFlags|SWP_SHOWWINDOW);
         c.dirty=true;
@@ -135,17 +137,21 @@ void App::restoreDesktop(bool settled){
     ambient(true);
     if(desktopChanged)desktopChanged(after);
 }
+void App::setDesktopHidden(bool hidden){
+    if(!awake||locked||modal||state.desktopHidden==hidden)return;
+    if(hidden)raised=false;
+    state.desktopHidden=hidden;
+    refreshAll(false);
+    save();
+}
 void App::raise(HWND below){
-    if(locked||modal)return;
+    if(locked||modal||!state.anyVisible())return;
+    if(state.desktopHidden)setDesktopHidden(false);
     HWND foregroundWindow=GetForegroundWindow();
     wchar_t activeClass[128]{};
     GetClassNameW(foregroundWindow,activeClass,128);
     raised=!preview && foregroundWindow!=GetShellWindow() &&
            wcscmp(activeClass,L"Progman")!=0 && wcscmp(activeClass,L"WorkerW")!=0;
-    if(!state.anyVisible()){
-        for(auto& c:cards)state.slot(c.index).visible=true;
-        save();
-    }
     refreshAll(false);
     // Keep the settings window interactive while previewing the group.
     for(auto& c:cards)if(state.slot(c.index).visible && c.monitor!=fullscreen)
@@ -160,13 +166,78 @@ void App::save(){
     if(editing)library.refresh();
     notifyPreferences();
 }
+namespace {
+uint64_t utcMillis(){
+    return uint64_t(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+void loadTimer(const fs::path& folder,Countdown& countdown){
+    Countdown::Record record{};
+    std::ifstream file(folder/L"countdown.dat",std::ios::binary);
+    if(file.read(reinterpret_cast<char*>(record.data()),sizeof record)&&file.peek()==EOF)
+        countdown.restore(record,GetTickCount64(),utcMillis());
+}
+bool storeTimer(const fs::path& folder,const Countdown& countdown){
+    if(folder.empty())return false;
+    std::error_code ec;
+    fs::create_directories(folder,ec);
+    if(ec)return false;
+    const auto path=folder/L"countdown.dat";
+    const auto tmp=folder/(L"countdown."+std::to_wstring(GetCurrentProcessId())+L"."+
+                            std::to_wstring(GetTickCount64())+L".tmp");
+    const auto record=countdown.snapshot(GetTickCount64(),utcMillis());
+    HANDLE file=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE)return false;
+    DWORD written=0;
+    const bool ok=WriteFile(file,record.data(),DWORD(sizeof record),&written,nullptr)&&
+                  written==sizeof record&&FlushFileBuffers(file);
+    CloseHandle(file);
+    if(ok&&MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return true;
+    DeleteFileW(tmp.c_str());
+    return false;
+}
+}
+void App::saveCountdown(){
+    if(!storeTimer(folder,countdown)&&warn)warn(L"倒计时状态无法保存，重新启动后可能无法恢复。");
+}
+void App::countdownAction(int action,int draft){
+    if(!awake||locked||modal||editing||state.desktopHidden)return;
+    const auto now=GetTickCount64();
+    const auto face=countdown.face(now);
+    if(face.phase==TimerPhase::Running&&!face.seconds){clock();return;}
+    if(draft>=0){
+        if(!countdown.configure(draft))return;
+    }else if(action==TimerToggle)countdown.toggle(now);
+    else if(action==TimerReset)countdown.reset();
+    else return;
+    saveCountdown();
+    clock();
+}
 void App::clock(){
     KillTimer(root(),tick);
     if(locked)return;
+    const auto now=GetTickCount64();
+    if(countdown.expire(now)){
+        saveCountdown();
+        if(test)SetPropW(root(),L"CountdownFinished",HANDLE(INT_PTR(1)));
+        else if(timerFinished)timerFinished();
+    }
     SYSTEMTIME time{};GetLocalTime(&time);
-    bool seconds=false,minutes=false;
+    bool seconds=false,minutes=false,timerVisible=false;
     for(auto& c:cards){
-        if(!state.slot(c.index).visible || c.monitor==fullscreen)continue;
+        if(c.id==0)c.view.countdown=state.countdownAt(c.index);
+        if(state.desktopHidden||!state.slot(c.index).visible||c.monitor==fullscreen)continue;
+        if(c.view.countdown){
+            timerVisible=true;
+            const auto next=countdown.face(now);
+            c.dirty|=c.view.timer!=next;
+            c.view.timer=next;
+            if(test){
+                SetPropW(c.hwnd,L"CountdownSeconds",HANDLE(INT_PTR(1+next.seconds)));
+                SetPropW(c.hwnd,L"CountdownPhase",HANDLE(INT_PTR(next.phase)));
+                if(next.phase!=TimerPhase::Done)RemovePropW(root(),L"CountdownFinished");
+            }
+            continue;
+        }
         auto& old=c.view.now;
         if(old.wDay!=time.wDay||old.wMonth!=time.wMonth||old.wYear!=time.wYear)c.dirty=true;
         if(c.id==0){
@@ -177,7 +248,12 @@ void App::clock(){
         }else if(c.id==1)minutes=true;
         old=time;
     }
-    if(minutes)SetTimer(root(),tick,UINT(1000-time.wMilliseconds+(seconds?0:(59-time.wSecond)*1000)+4),nullptr);
+    int wait=countdown.wakeIn(now,timerVisible);
+    if(minutes){
+        const int next=1000-time.wMilliseconds+(seconds?0:(59-time.wSecond)*1000)+4;
+        if(!wait||next<wait)wait=next;
+    }
+    if(wait)SetTimer(root(),tick,UINT(wait),nullptr);
 }
 void App::report(const wchar_t* filename){
     if(!test)return;
@@ -195,6 +271,7 @@ void App::mount(HWND host,const fs::path& directory,luma::Renderer& renderer,boo
     // Only the isolated optical test harness can load a free-form fixture
     // (e.g. fourteen weather surfaces in the same render comparison).
     if(!preview){
+        loadTimer(folder,countdown);
         const auto before=state.capture(L"");
         const auto layouts=state.profiles;
         useFixedStacks(state);
@@ -235,7 +312,7 @@ void App::pause(bool sleeping,HMONITOR fullscreenDisplay){
 DWORD App::collect(HANDLE* ready,Card** pending){
     if(!awake || locked)return 0;
     DWORD n=0;
-    for(auto& c:cards)if((c.dirty||c.moving) && c.gpu && c.monitor!=fullscreen && state.slot(c.index).visible &&
+    for(auto& c:cards)if(!state.desktopHidden&&(c.dirty||c.moving) && c.gpu && c.monitor!=fullscreen && state.slot(c.index).visible &&
                         IsWindowVisible(c.hwnd) && !IsIconic(c.hwnd)){
         ready[n]=c.gpu->ready();
         pending[n++]=&c;
@@ -247,6 +324,9 @@ void App::stop(){
     if(awake)report(L"widgets-end.txt");
     music.stop(*this);
     if(awake){
+        // Rebase on current UTC after a wall-clock change during this session.
+        if(!preview&&countdown.face(GetTickCount64()).phase==TimerPhase::Running)
+            storeTimer(folder,countdown);
         KillTimer(root(),ambientTimer);KillTimer(root(),smartTimer);
         KillTimer(root(),desktopTimer);KillTimer(root(),desktopFrameTimer);
     }

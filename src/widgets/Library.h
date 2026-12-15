@@ -9,6 +9,8 @@ struct App;
 class Library final {
 public:
     HWND hwnd{};
+    std::wstring profileDraft;
+    bool finishProfile();
     Library();
     ~Library();
     Library(const Library&) = delete;

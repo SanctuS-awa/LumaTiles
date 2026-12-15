@@ -385,13 +385,14 @@ int App::run(){
     int argc=0;
     auto args=CommandLineToArgvW(GetCommandLineW(),&argc);
     folder=dataFolder();
-    bool widgetTest=false,widgetPreview=false,openPanel=false,musicTest=false,musicLive=false,quitExisting=false;
+    bool widgetTest=false,widgetPreview=false,openPanel=false,loginStart=false,musicTest=false,musicLive=false,quitExisting=false;
     for(int i=1;i<argc;i++){
         std::wstring arg=args[i];
         if(arg.starts_with(L"--data-dir=")){folder=arg.substr(11);isolated=true;}
         else if(arg==L"--data-dir"&&i+1<argc){folder=args[++i];isolated=true;}
         else if(arg==L"--stats")stats=true;
         else if(arg==L"--settings")openPanel=true;
+        else if(arg==L"--startup")loginStart=true;
         else if(arg==L"--quit")quitExisting=true;
         else if(arg==L"--test")widgetTest=true;
         else if(arg==L"--preview")widgetPreview=true;
@@ -418,6 +419,7 @@ int App::run(){
                     if(!IsWindowEnabled(existing))return 2;
                     return PostMessageW(existing,WM_CLOSE,0,0)?0:2;
                 }
+                if(loginStart)return 0;
                 DWORD pid{};
                 if(GetWindowThreadProcessId(existing,&pid)&&pid)AllowSetForegroundWindow(pid);
                 PostMessageW(existing,wake,openPanel,0);
@@ -466,6 +468,7 @@ int App::run(){
         syncWallpaper();return &background;
     };
     desk.warn=[this](const wchar_t* text){notify(text);};
+    desk.timerFinished=[this]{notify(L"倒计时结束，时间到了。",true);};
     desk.libraryTheme=config.theme;desk.libraryAccent=config.accent;
     desk.preferencesChanged=[this]{panel.sync();};
     desk.leaveEditor=[this]{panel.leaveLibrary();};
@@ -489,7 +492,7 @@ int App::run(){
     }
     policy();
     wallpaperModeChanged();
-    if(!isolated && !config.hidden)reveal();
+    if(!isolated&&!config.hidden&&!loginStart)reveal();
     if(openPanel)showSettings();
     if(stats){SetTimer(window,100,3000,nullptr);SetTimer(window,101,10000,nullptr);}
     loop();

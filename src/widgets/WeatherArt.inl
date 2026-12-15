@@ -188,34 +188,26 @@ void Art::weather(){
         drawText(glyphs.Get(),Point2F(x,y-40.f),size,color);
         return x;
     };
-    // Keep the interaction cue beside the measured, possibly ellipsized name.
-    // Only keyboard navigation needs a visible focus ring.
     auto city=[&](std::wstring_view name,float x,float y,float end){
-        const float room=end-x-15.f;
-        auto glyphs=resources.layout({Font::City,18.f,true},name,room);
+        auto glyphs=resources.layout({Font::City,18.f,true},name,end-x);
         drawText(glyphs.Get(),Point2F(x,y-40.f),18,ink);
-        const float tip=x+std::min(room,widthOf(glyphs.Get()))+10;
-        const auto color=v.pressed==WeatherCity?ink:subtle;
-        stroke(Point2F(tip-2,y-3.5f),Point2F(tip+1.5f,y),1.55f,color);
-        stroke(Point2F(tip+1.5f,y),Point2F(tip-2,y+3.5f),1.55f,color);
-        focus(WeatherCity,RectF(x-5,y-14,tip+7,y+14),8);
     };
 
     // Both sizes keep the city and current reading. Use the condition line
     // for transient status instead of reserving a permanent footer.
     if(!data.valid){
         const bool empty=data.city.empty()&&!data.loading&&data.error.empty();
-        const auto name=data.city.empty()?L"选择城市":data.city;
+        const auto name=data.city.empty()?L"天气":data.city;
         const auto status=data.loading?L"正在更新天气…":
                           data.error.empty()?L"右键可刷新天气":data.error;
         if(v.wideCard){
             icons.icon(1,true,53,84,62);
             city(name,102,69,right);
-            label(empty?L"查看实况和未来六小时天气":status,Font::Item,14,102,99,right-102,subtle,true);
+            label(empty?L"请在「桌面小组件」设置中选择城市":status,Font::Item,13,102,99,right-102,subtle,true);
         }else{
             city(name,left,27,right);
             icons.icon(1,true,84,83,63);
-            label(empty?L"查看当地天气":status,Font::Item,14,84,137,right-left,subtle);
+            label(empty?L"请在设置中选择城市":status,Font::Item,14,84,137,right-left,subtle);
         }
         return;
     }

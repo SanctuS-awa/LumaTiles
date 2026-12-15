@@ -85,27 +85,33 @@ void exercise(const fs::path& exe,const fs::path& dir,bool shots){
         return intact(s)&&s.slot(3).placed&&s.slot(3).x==s.slot(8).x&&s.slot(3).y==s.slot(8).y&&
             !same(origin,app.body(weather))&&!overlaps(app.body(clock),app.body(weather));
     });
-    app.click(groupSwitch+3);
+    app.send(app.dock(),WM_COMMAND,showDevices);
     app.expect("enable devices together",[&](const State& s){
-        return intact(s)&&s.slot(5).visible!=s.slot(6).visible;
+        return intact(s)&&s.stacked(5)&&s.slot(5).visible!=s.slot(6).visible;
     });
     app.save(workLayout);
     auto saved=app.expect("save a complete desktop",[&](const State& s){
         return intact(s)&&s.profiles.size()==1&&s.profiles[0]==s.capture(workLayout);
     });
     app.click(catalog);
-    app.click(groupSwitch+3);
-    app.click(groupSwitch+1);
-    app.expect("hide both pages in two groups",[&](const State& s){
-        return intact(s)&&!s.slot(5).visible&&!s.slot(6).visible&&!s.slot(1).visible&&!s.slot(2).visible;
-    });
+    app.send(app.dock(),WM_COMMAND,showDevices);
+    app.send(app.dock(),WM_COMMAND,showAgenda);
+    app.click(stackSwitch+3);
+    app.click(stackSwitch+1);
+    auto hidden=[&](const Child& child,const State& s){
+        return intact(s)&&!s.stacked(5)&&!s.stacked(1)&&!s.slot(5).visible&&!s.slot(6).visible&&
+               !s.slot(1).visible&&!s.slot(2).visible&&!child.card(L"LumaWidgets.System.5")&&
+               !child.card(L"LumaWidgets.Battery.6")&&!child.card(L"LumaWidgets.Calendar")&&
+               !child.card(L"LumaWidgets.Tasks");
+    };
+    app.expect("pinning two hidden groups keeps their windows hidden",[&](const State& s){return hidden(app,s);});
     app.save(focusLayout);
     auto quiet=app.expect("save second layout",[&](const State& s){
         return intact(s)&&s.profiles.size()==2&&s.capture(focusLayout)==s.profiles[1];
     });
     if(shots)app.capture(L"layouts.png");
     app.click(applyLayout);
-    app.expect("apply restores positions, visibility and both pages",[&](const State& s){
+    app.expect("apply restores positions, visibility and stacking",[&](const State& s){
         return intact(s)&&s.capture(workLayout)==saved.profiles[0];
     });
     app.close();
@@ -114,7 +120,8 @@ void exercise(const fs::path& exe,const fs::path& dir,bool shots){
     restarted.click(layouts);
     restarted.click(applyLayout+2);
     restarted.expect("apply quiet layout after restart",[&](const State& s){
-        return intact(s)&&s.capture(focusLayout)==quiet.profiles[1]&&s.profiles==quiet.profiles;
+        return hidden(restarted,s)&&s.capture(focusLayout)==quiet.profiles[1]&&
+               s.profiles==quiet.profiles;
     });
     restarted.click(applyLayout+1);
     restarted.expect("first delete click requests confirmation",[&](const State& s){return s.profiles==quiet.profiles;});

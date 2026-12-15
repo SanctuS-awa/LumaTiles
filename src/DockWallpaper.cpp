@@ -32,7 +32,7 @@ void App::requestFrame(){
         targets[i]=target;
     };
     if(!config.hidden&&!layer&&!edge.fullyCovered())include(0,monitor,window);
-    if(desk.awake&&!desk.raised&&!desk.locked){
+    if(desk.awake&&!desk.state.desktopHidden&&!desk.raised&&!desk.locked){
         for(const auto& card:desk.cards)if(desk.state.slot(card.index).visible)
             include(1+card.index,card.monitor,card.hwnd);
     }

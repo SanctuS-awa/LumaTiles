@@ -18,6 +18,8 @@ widgets.bak
 *.bak.tmp
 *.user
 *.pdb
+countdown.dat
+countdown.*.tmp
 corrections.dat
 corrections.dat.*.tmp
 /lyrics/

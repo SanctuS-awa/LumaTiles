@@ -9,7 +9,7 @@ void App::ambient(bool checkExposure){
     std::array<HWND,maxCards> windows{};
     for(auto& card:cards){
         const auto bit=1u<<card.index;
-        const bool live=!locked && card.monitor!=fullscreen && state.slot(card.index).visible;
+        const bool live=!locked&&!state.desktopHidden && card.monitor!=fullscreen && state.slot(card.index).visible;
         const bool isWeather=card.view.kind==Kind::Weather;
         const auto layer=live&&isWeather&&!reduced&&!contrast&&!opaque&&!raised?
             forecastLayer(card.view.weather):WeatherLayer{};

@@ -28,7 +28,7 @@ template<class F> auto background(F work){
 }
 bool showing(const App& app,int index){
     auto& card=app.cards[index];
-    return app.awake && app.state.slot(index).visible && !app.locked && card.monitor!=app.fullscreen;
+    return app.awake && !app.state.desktopHidden && app.state.slot(index).visible && !app.locked && card.monitor!=app.fullscreen;
 }
 bool ready(auto& f){return f.valid() && f.wait_for(0ms)==std::future_status::ready;}
 void arm(App& app,int index,UINT delay){
@@ -115,19 +115,16 @@ void WeatherController::matches(App& app,std::vector<City> results,HWND owner){
     if(results.empty()){v.error=L"未找到该城市";return;}
     int selected=0;
     if(results.size()>1){
-        POINT anchor{card.pos.x+card.layout.w/2,card.pos.y+card.layout.h/2};
-        if(owner){
-            // Search completes asynchronously. Never take focus back from
-            // another app or pop up on the desktop after settings closed.
-            RECT bounds{};
-            if(!IsWindow(owner) || GetWindowThreadProcessId(owner,nullptr)!=GetCurrentThreadId() ||
-               !IsWindowVisible(owner) || IsIconic(owner) || owner!=GetForegroundWindow() ||
-               !GetWindowRect(owner,&bounds)){
-                v.error=L"请重新选城";
-                return;
-            }
-            anchor={(bounds.left+bounds.right)/2,(bounds.top+bounds.bottom)/2};
-        }else owner=card.hwnd;
+        // Never present a delayed city picker on the desktop after
+        // Settings has closed or lost focus.
+        RECT bounds{};
+        if(!IsWindow(owner) || GetWindowThreadProcessId(owner,nullptr)!=GetCurrentThreadId() ||
+           !IsWindowVisible(owner) || IsIconic(owner) || owner!=GetForegroundWindow() ||
+           !GetWindowRect(owner,&bounds)){
+            v.error=L"请在设置中重新选城";
+            return;
+        }
+        POINT anchor{(bounds.left+bounds.right)/2,(bounds.top+bounds.bottom)/2};
         HMENU menu=CreatePopupMenu();
         if(!menu)return;
         int n=0;
@@ -142,7 +139,6 @@ void WeatherController::matches(App& app,std::vector<City> results,HWND owner){
         AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
         AppendMenuW(menu,MF_STRING,100,L"取消");
         app.modal=true;
-        if(owner==card.hwnd)SetForegroundWindow(owner);
         int chosen=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_RIGHTBUTTON|TPM_CENTERALIGN,
             anchor.x,anchor.y,owner,nullptr);
         DestroyMenu(menu);
@@ -151,10 +147,10 @@ void WeatherController::matches(App& app,std::vector<City> results,HWND owner){
         selected=chosen-1;
     }
     const auto& c=results[selected];
-    const int group=app.state.stackOf(index);
+    const int group=app.state.groupOf(index);
     if(group>=0)for(int other:app.state.stacks[group].members){
         if(index!=other&&CompareStringOrdinal(c.name.c_str(),-1,app.state.cityAt(other).c_str(),-1,TRUE)==CSTR_EQUAL){
-            v.error=L"此城市已在叠放中";
+            v.error=L"其他天气卡片已选用此城市";
             if(app.editing)app.library.message(v.error);
             return;
         }
@@ -212,10 +208,10 @@ void WeatherController::command(App& app,int action,HWND owner){
         return;
     }
     if(action==ChooseCity){
-        if(!showing(app,index))return;
+        if(!showing(app,index)||!IsWindow(owner))return;
         std::wstring text=location(app,index).name;
         app.modal=true;
-        bool ok=editCity(owner?owner:c.hwnd,text);
+        bool ok=editCity(owner,text);
         app.modal=false;
         c.over=false;c.view.hovered=None;c.dirty=true;
         if(!ok || !showing(app,index))return;

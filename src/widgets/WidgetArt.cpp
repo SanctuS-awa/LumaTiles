@@ -171,11 +171,12 @@ struct Art {
         focus(id,b);
     }
     void clock(bool digital);
+    void countdown();
     void calendar(const State& state);
     void tasks(const State& state);
     void weather();
     void music();
-    void gauge(Point center,float radius,float width,int percent,ColorF tint);
+    void gauge(Point center,float radius,float width,float percent,ColorF tint);
     void systemStatus();
     void battery();
     void contents(const State& state);
@@ -189,6 +190,7 @@ std::wstring pairDigits(unsigned n){
 #include "WeatherArt.inl"
 #include "MusicArt.inl"
 #include "TelemetryArt.inl"
+#include "CountdownArt.inl"
 
 void Art::clock(bool digital){
     const auto& now=v.now;
@@ -241,7 +243,7 @@ void Art::clock(bool digital){
 
 void Art::contents(const State& state){
     switch(v.kind){
-    case Kind::Clock:    clock(v.digital); break;
+    case Kind::Clock:    if(v.countdown)countdown();else clock(v.digital); break;
     case Kind::Calendar: calendar(state); break;
     case Kind::Tasks:    tasks(state); break;
     case Kind::Weather:  weather(); break;
@@ -274,9 +276,8 @@ void Art::pageDots(const StackVisual& stack,float width,float visibility){
 int hit(const State& state,const View& v,float x,float y){
     if(x<0 || y<0 || y>=side || x>=(v.wideCard ? wide : side)) return None;
     if(v.kind==Kind::Music) return musicHit(v.music.track,x,y);
-    if(v.kind==Kind::System||v.kind==Kind::Battery) return None;
-    if(v.kind==Kind::Weather) return WeatherCity;
-    if(v.kind==Kind::Clock) return ToggleClock;
+    if(v.kind==Kind::System||v.kind==Kind::Battery||v.kind==Kind::Weather) return None;
+    if(v.kind==Kind::Clock) return v.countdown?timerHit(v,x,y):ToggleClock;
     if(v.kind==Kind::Calendar){
         if(inside(monthLabel,x,y)) return Today;
         if(inside(prevButton,x,y)) return Previous;
@@ -293,7 +294,8 @@ int hit(const State& state,const View& v,float x,float y){
     const int count=int(state.tasks.size());
     const int start=std::clamp(v.firstTask,0,std::max(0,count-layout.rows));
     for(int row=0;row<layout.rows && start+row<count;++row)
-        if(inside(layout.row(row,count),x,y)) return start+row;
+        if(inside(layout.row(row,count),x,y))
+            return (x<layout.textLeft?0:EditTaskBase)+start+row;
     return None;
 }
 

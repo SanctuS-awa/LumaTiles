@@ -1,6 +1,6 @@
 // Draw over the same refracted surface as the clock. The empty part of a
 // ring remains visible even at zero and in monochrome high contrast mode.
-void Art::gauge(Point p,float r,float width,int percent,ColorF tint){
+void Art::gauge(Point p,float r,float width,float percent,ColorF tint){
     ring(p,r,width,alpha(ink,.24f));
     if(percent<=0)return;
     if(percent>=100){
@@ -51,7 +51,7 @@ void Art::systemStatus(){
         }
         const float x=wide*.5f+109*(index-1);
         label(name,Font::Title,14,x,23,92,ink);
-        gauge({x,77},33,6,value,tint);
+        gauge({x,77},33,6,float(value),tint);
         label(number,Font::Time,value==100?19.f:22.f,x,76,66,ink);
         // A fixed 0–100% scale lets the three histories be compared directly.
         // Skip holes rather than inventing a slope from zero on resume.
@@ -112,7 +112,7 @@ void Art::battery(){
         else if(v.wideCard&&mains&&!full&&!b.charging)detail=L"未在充电";
         else if(v.wideCard&&b.charging&&mains)detail=L"已接通电源";
     }
-    gauge(center,v.wideCard?54.f:41.f,v.wideCard?9.f:7.f,b.percent,tint);
+    gauge(center,v.wideCard?54.f:41.f,v.wideCard?9.f:7.f,float(b.percent),tint);
     if(known){
         const float size=v.wideCard?32.f:24.f;
         label(meterReading(b.percent),Font::Time,size,center.x,center.y-(b.charging?8.f:0.f),

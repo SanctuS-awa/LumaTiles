@@ -24,6 +24,7 @@ constexpr auto weatherName = L"LumaWidgets.Weather";
 constexpr auto musicName = L"LumaWidgets.Music";
 constexpr UINT musicCommand = 213;
 constexpr UINT weatherCommand = 208;
+constexpr UINT chooseCityCommand = 209;
 constexpr UINT clearCityCommand = 210;
 constexpr auto cardClass = L"LumaWidgets.Card";
 constexpr auto dockClass = L"LumaDock.Window";
@@ -75,11 +76,12 @@ struct Process {
         }
         CloseHandle(process);
     }
-    void launch(const fs::path& exe,bool preview=false) {
+    void launch(const fs::path& exe,bool preview=false,bool login=false) {
         std::wstring cmd = L"\"" + exe.wstring() + L"\" \"--data-dir=" +
                            dir.wstring() + L"\" --test";
         opticalPreview=preview;
         if(preview)cmd+=L" --preview";
+        if(login)cmd+=L" --startup";
         STARTUPINFOW si{};
         si.cb = sizeof si;
         PROCESS_INFORMATION pi{};
@@ -251,6 +253,36 @@ struct Process {
         until("restore music", [&]{return allCards();});
         expect("restore music", [](const State& s){return s.slots[4].visible && !s.musicOnline;});
     }
+    HWND weatherSettings(int command) const {
+        post(dock(),WM_COMMAND,100);
+        HWND settings{};
+        until("open Settings",[&]{
+            settings=find(nullptr,L"LumaTiles.Settings");
+            return owns(settings)&&owns(GetDlgItem(settings,1203));
+        });
+        auto button=[&](int id){
+            HWND control{};
+            until("weather settings control",[&]{
+                control=GetDlgItem(settings,id);
+                return owns(control)&&IsWindowVisible(control)&&IsWindowEnabled(control);
+            });
+            post(control,BM_CLICK);
+        };
+        button(1203); // Widgets
+        button(1300); // General
+        button(command);
+        return settings;
+    }
+    void passiveWeather(bool wide) const {
+        const auto weather=find(weatherName);
+        click(weather,wide?103:43,28);
+        click(weather,wide?widgets::wide/2:widgets::side/2,widgets::side/2);
+        post(weather,WM_COMMAND,chooseCityCommand);
+        Sleep(160);
+        require(!find(L"设置天气城市",L"#32770")&&!find(nullptr,L"LumaTiles.Settings"),
+                "weather card must not open a city picker or Settings");
+        note("PASS weather clicks on name and body leave city editor closed");
+    }
     void exerciseWeather() const {
         HWND panel=dock();
         const auto tasks=rect(agendaPage()), weather=rect(find(weatherName));
@@ -275,7 +307,8 @@ struct Process {
         expect("Dock restores weather", [](const State& s){return s.slots[3].visible && s.city.empty();});
         expectWeatherIdle("weather hidden and restored");
         // Do not type, submit, or resolve a location in this offline test.
-        click(find(weatherName), widgets::wide/2, widgets::side/2);
+        passiveWeather(true);
+        const auto settings=weatherSettings(chooseCityCommand);
         HWND dialog{}, cancel{};
         until("city dialog", [&]{
             dialog=find(L"设置天气城市", L"#32770");
@@ -284,6 +317,8 @@ struct Process {
         });
         post(dialog,WM_COMMAND,MAKEWPARAM(IDCANCEL,BN_CLICKED),reinterpret_cast<LPARAM>(cancel));
         until("city dialog dismissed", [&]{return !owns(dialog);});
+        post(settings,WM_CLOSE);
+        until("weather settings closed",[&]{return !find(nullptr,L"LumaTiles.Settings");});
         checkDock(panel);
         expect("city selection cancelled with no saved location",[](const State& s){
             return s.city.empty() && s.latitude==0 && s.longitude==0 && s.slots[3].visible;
@@ -291,7 +326,7 @@ struct Process {
         expectWeatherIdle("city selection cancelled");
     }
     void chooseExampleCity() const {
-        click(find(weatherName),widgets::wide/2,widgets::side/2);
+        const auto settings=weatherSettings(chooseCityCommand);
         HWND dialog{},edit{};
         until("city editor", [&]{
             dialog=find(L"设置天气城市",L"#32770");
@@ -313,7 +348,8 @@ struct Process {
             }
             return false;
         },25s);
-        note("PASS manual city selection and save");
+        post(settings,WM_CLOSE);
+        note("PASS manual city selection in settings and save");
     }
     void checkForecast() const {
         until("live weather presented",[&]{
@@ -445,6 +481,7 @@ void sizes(const fs::path& exe,const fs::path& dir,bool wide){
     }
     note(wide?"PASS three wide cards plus fixed clock/music":"PASS three square cards plus fixed clock/music");
     window_probe::capture(child,tasks,dir/(wide?L"tasks-1x2.png":L"tasks-1x1.png"));
+    child.passiveWeather(wide);
     window_probe::capture(child,weather,dir/(wide?L"weather-1x2.png":L"weather-1x1.png"));
     window_probe::capture(child,calendar,dir/(wide?L"calendar-1x2.png":L"calendar-1x1.png"));
     // Derive today's actual grid cell from the local month, including six-week months.
@@ -590,6 +627,35 @@ void run(const fs::path& exe, const fs::path& dir) {
         return !s.digitalAt(0)&&s.slot(0).visible&&child.find(clockName)&&!child.find(digitalName)&&completed(s);
     });
     child.close();
+    State longList;
+    require(widgets::loadState(dir,longList),"read private task fixture");
+    longList.tasks={{L"第一条"},{L"第二条"},{L"第三条"},{L"第四条"},{L"第五条"}};
+    require(widgets::saveState(dir,longList),"save long task list");
+    child.launch(exe,false,true);
+    require(!child.find(nullptr,L"LumaTiles.Settings"),"login unexpectedly opened settings");
+    auto list=child.showAgenda(tasksName);
+    child.post(list,WM_MOUSEWHEEL,MAKEWPARAM(0,-WHEEL_DELTA));
+    child.until("wheel inside a long list reveals item five",[&]{
+        return INT_PTR(GetPropW(list,L"TaskFirstRow"))==2&&child.find(tasksName)==list;
+    });
+    child.click(list,86,140);
+    HWND field{};
+    child.until("clicking text opens the fifth item",[&]{
+        field=GetDlgItem(list,100);
+        if(!child.owns(field)||!IsWindowVisible(field))return false;
+        wchar_t text[32]{};
+        SendMessageW(field,WM_GETTEXT,std::size(text),LPARAM(text));
+        return !wcscmp(text,L"第五条");
+    });
+    child.post(field,WM_CHAR,L'新',1);
+    child.post(field,WM_KEYDOWN,VK_RETURN);
+    child.expect("edit label without completing the task",[](const State& s){
+        return s.tasks.size()==5&&s.tasks.back().text==L"新"&&!s.tasks.back().done;
+    });
+    child.post(list,WM_MOUSEWHEEL,MAKEWPARAM(MK_SHIFT,WHEEL_DELTA));
+    child.until("shift wheel flips a long list to calendar",[&]{return child.find(calendarName)!=nullptr;});
+    note("PASS quiet login, long-list scroll, edit task text and Shift+wheel");
+    child.close();
 }
 }
 
@@ -647,11 +713,12 @@ int wmain(int argc, wchar_t** argv) {
             child.close();
             child.launch(exe);
             child.checkForecast();
-            child.post(child.find(weatherName),WM_COMMAND,clearCityCommand);
+            const auto settings=child.weatherSettings(clearCityCommand);
             child.expect("cleared city and saved coordinates",[](const State& s){
                 return s.city.empty() && s.latitude==0 && s.longitude==0;
             });
             child.expectWeatherIdle("clear city without confirmation");
+            child.post(settings,WM_CLOSE);
             child.close();
             child.launch(exe);
             child.expectWeatherIdle("restart after clearing city");

@@ -24,17 +24,28 @@ struct Layout {
         const int inset=px(24*scale),pitch=px((side+gap)*scale);
         const int right=work.right-inset;
         int row=0,open=-1;
-        for(int id:{0,1,3,5,4}){
-            const int g=state.stackOf(id);
-            if(g>=0)id=state.stacks[g].members[state.stacks[g].active];
-            if(!state.slot(id).visible||state.slot(id).placed)continue;
+        POINT found{};
+        auto place=[&](int id){
+            if(!state.slot(id).visible||state.slot(id).placed)return false;
             const bool large=state.wideAt(id);
             int x=right-px((large?wide:side)*scale);
             int y;
             if(large)y=row++;
             else if(open<0)y=open=row++;
             else {y=open;open=-1;x-=pitch;}
-            if(index==id)return limit({x,work.top+inset+y*pitch});
+            if(index!=id)return false;
+            found=limit({x,work.top+inset+y*pitch});
+            return true;
+        };
+        for(int id:{0,1,3,5,4}){
+            if(id>=cardCount+int(state.extras.size()))continue;
+            const int g=state.groupOf(id);
+            if(g<0){
+                if(place(id))return found;
+            }else{
+                const auto& group=state.stacks[g];
+                if(place(group.members[group.active]))return found;
+            }
         }
         return position(int(state.kindAt(index)),state.slot(index));
     }

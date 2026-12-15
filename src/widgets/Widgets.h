@@ -1,12 +1,14 @@
 #pragma once
 #include <windows.h>
 #include <cstdint>
+#include <bit>
 #include <array>
 #include <vector>
 #include <string>
 #include <filesystem>
 #include "../music/Model.h"
 #include "Telemetry.h"
+#include "Countdown.h"
 
 namespace widgets {
 enum class Kind : int { Clock=0, Calendar=1, Tasks=2, Weather=3, Music=4, System=5, Battery=6 };
@@ -14,7 +16,7 @@ enum class Kind : int { Clock=0, Calendar=1, Tasks=2, Weather=3, Music=4, System
 // optional instances, so an upgrade does not add or reshuffle desktop cards.
 inline constexpr int cardCount=5,kindCount=7;
 inline constexpr bool resizable(Kind kind){return kind!=Kind::Clock&&kind!=Kind::Music;}
-inline constexpr int maxCards=23, maxProfiles=12, maxProfileName=24;
+inline constexpr int maxCards=24, maxProfiles=12, maxProfileName=24;
 struct MusicView {
     luma::Track track;
     std::shared_ptr<const luma::Lines> lyrics;
@@ -66,8 +68,23 @@ struct Extra {
 };
 struct Stack {
     std::vector<int> members; // Ordered indices into this layout's slots and extras.
-    int active=0; // Page offset. Only members[active] can be visible.
+    int active=0; // The only page that can own the group's desktop window.
     bool automatic=true;
+    bool enabled=true;
+    std::vector<Slot> separated; // Legacy v9 placements, retained for round trips.
+    uint32_t removed=0; // One bit per page, independent of group visibility.
+    bool hasCountdown() const {return members.size()==3&&members[0]==0&&members[1]==7;}
+    bool included(int page) const {return !(removed & (1u<<page));}
+    int pageCount() const {return int(members.size())-std::popcount(removed);}
+    int nextPage(int direction) const {
+        const int count=int(members.size());
+        int page=active;
+        for(int i=0;i<count;++i){
+            page=(page+direction+count)%count;
+            if(included(page))return page;
+        }
+        return active;
+    }
     bool operator==(const Stack&) const = default;
 };
 // A layout never contains user content, media permissions or other profiles.
@@ -100,6 +117,10 @@ struct State {
     std::vector<Extra> extras;
     std::vector<Profile> profiles;
     std::vector<Stack> stacks;
+    bool desktopHidden=false; // Layouts retain their individual visible slots while hidden.
+    static constexpr std::array<int,kindCount> inheritStyle{-1,-1,-1,-1,-1,-1,-1};
+    std::array<int,kindCount> tileGlass=inheritStyle; // Per Kind, -1 inherits the shared material.
+    std::array<int,kindCount> tileInk=inheritStyle;   // Per Kind, -1 inherits inkMode.
     Profile capture(const std::wstring& name) const {
         return {name,slots,doubleWidth,digital,zoom,locked,city,latitude,longitude,extras,stacks};
     }
@@ -115,10 +136,19 @@ struct State {
     const Slot& slot(int index) const {
         return index<cardCount?slots.at(index):extras.at(index-cardCount).slot;
     }
-    int stackOf(int index) const {
+    int groupOf(int index) const {
         for(int group=0;group<int(stacks.size());++group)
             for(int member:stacks[group].members)if(member==index)return group;
         return -1;
+    }
+    int stackOf(int index) const {
+        const int group=groupOf(index);
+        return group>=0&&stacks[group].enabled&&stacks[group].pageCount()>1?group:-1;
+    }
+    bool stacked(int index) const { return stackOf(index)>=0; }
+    bool countdownAt(int index) const {
+        const int group=groupOf(0);
+        return group>=0&&stacks[group].hasCountdown()&&stacks[group].members[2]==index;
     }
     Kind kindAt(int index) const {
         return index<cardCount?Kind(index):extras.at(index-cardCount).kind;
@@ -166,6 +196,14 @@ inline bool acceptsStack(const State& state,const std::vector<int>& members){
         }
         return true;
     }
+    // The optional third page belongs to the canonical clock pair. Its
+    // extra slot follows the weather pages, whose IDs must remain stable.
+    if(members.size()==3&&first==0&&second==7){
+        const int timer=members[2];
+        return timer==cardCount+int(state.extras.size())-1&&
+               b==Kind::Clock&&state.kindAt(timer)==Kind::Clock&&
+               !state.digitalAt(first)&&state.digitalAt(second)&&!state.digitalAt(timer);
+    }
     if(members.size()!=2)return false;
     if(a==Kind::Clock&&b==Kind::Clock)
         return !state.wideAt(first)&&state.digitalAt(first)!=state.digitalAt(second);
@@ -187,6 +225,9 @@ struct View {
     Kind kind=Kind::Clock;
     bool wideCard=false;
     bool editing=false,digital=false;
+    bool countdown=false;
+    TimerFace timer;
+    int timerDraft=-1; // Local time picker. A negative value shows the dial.
     TelemetryView telemetry;
     WeatherView weather;
     MusicView music;
@@ -201,6 +242,8 @@ struct View {
     float hover=0,pressure=0;
 };
 // Task actions are indices into State::tasks; add=1000. Calendar prev/next/today=1001..3. Clock toggle=1004.
-enum Action : int { None=-1, Add=1000, Previous, Next, Today, ToggleClock, WeatherCity,
-                    MusicPrev, MusicPlay, MusicNext, MusicLyrics, TaskSave, TaskCancel };
+enum Action : int { None=-1, Add=1000, Previous, Next, Today, ToggleClock,
+                    MusicPrev, MusicPlay, MusicNext, MusicLyrics, TaskSave, TaskCancel,
+                    TimerToggle, TimerReset, TimerHourUp, TimerMinuteUp, TimerSecondUp,
+                    TimerHourDown, TimerMinuteDown, TimerSecondDown, TimerLast=TimerSecondDown, EditTaskBase=2000 };
 } // widgets

@@ -37,7 +37,7 @@ enum Command:int {
     ShowCard=200,Show=203,ToggleAll=204,Reset,Lock,Refresh,
     ShowWeather=208,ChooseCity,ClearCity,UpdateWeather,WeatherInfo,
     ShowMusic=213,MusicOptions,MusicOnline,TaskTint=216,
-    ShowDevices=239,EditDesktop=240,HideGroup,ChangeWidth,Ink=300,Size=400
+    ShowDevices=239,EditDesktop=240,HideCard,ChangeWidth,UndoLayout,WeatherSettings,Ink=300,Size=400
 };
 constexpr int showCommand(int id){return id==4?ShowMusic:id==3?ShowWeather:ShowCard+id;}
 constexpr wchar_t windowClass[]=L"LumaWidgets.Card";
@@ -115,6 +115,7 @@ struct App {
     HWND dock{};
     std::function<luma::Backdrop*(HMONITOR)> sharedWallpaper;
     std::function<void(const wchar_t*)> warn;
+    std::function<void()> timerFinished;
     std::function<void()> preferencesChanged;
     std::deque<Card> cards=std::deque<Card>(cardCount);
     WeatherController& weather=cards[3].weather;
@@ -144,15 +145,26 @@ struct App {
     // Destruction and compaction are only safe between frame batches.
     std::deque<std::function<void()>> editorChanges;
     void flushEditorChanges();
-    void restoreProfile(const Profile& profile);
+    void restoreProfile(const Profile& profile,bool undo=false);
+    std::deque<Profile> undoLayouts;
+    void rememberLayout(Profile prior);
+    void undoLayout();
+    void selectClock(int page);
+    void setDesktopHidden(bool hidden);
+    void editInPlace(HWND parent);
+    HWND editorHost{};
+    int previewGlass=-1,previewKind=-1;
     void resizeWidget(int index);
     void beginEditing();
     void embedEditor(HWND parent,RECT bounds,int dpi,bool profiles);
-    void toggleGroup(int index,HWND owner=nullptr);
+    void toggleGroup(int index,HWND owner=nullptr,const Profile* history=nullptr);
+    void hideCard(int index);
+    void toggleStack(int index);
     void turnStack(int group,int page,int direction,bool manual);
-    bool cycleStack(int index,int direction);
+    bool cycleStack(int index,int direction,bool fromSettings=false);
     int activeCard(int index)const;
     bool shown(int index)const;
+    PCWSTR displayTitle(int index,PCWSTR title)const;
     bool displayDigital()const;
     void syncStacks();
     void resizeStack(int index,bool large);
@@ -179,6 +191,9 @@ struct App {
     bool resolveOverlaps(bool persist);
     void setWide(Kind kind,bool wideCard);
     void clock();
+    Countdown countdown;
+    void countdownAction(int action,int draft=-1);
+    void saveCountdown();
     void save();
     void notifyPreferences() const {if(preferencesChanged)preferencesChanged();}
     void raise(HWND below=HWND_TOP);

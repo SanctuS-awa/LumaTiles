@@ -1,8 +1,9 @@
 // The library never reads a desktop or a user's messages and media. Each
 // sample uses a local scene, the shared optical material and its own ink.
-void thumbnail(HDC dc,RECT bounds,Kind kind,bool large,bool alternate=false){
+void thumbnail(HDC dc,RECT bounds,Kind kind,bool large,bool alternate,bool behind=false,bool timer=false){
     const int i=int(kind);
     const int h=dip(46),w=large?dip(96):h;
+    const int radius=dip(8);
     int left=(bounds.left+bounds.right-w)/2,top=(bounds.top+bounds.bottom-h)/2;
     RECT rect{left,top,left+w,top+h};
     auto& pixels=samples[int(large)][i];
@@ -23,22 +24,22 @@ void thumbnail(HDC dc,RECT bounds,Kind kind,bool large,bool alternate=false){
             std::copy_n(from,sw,tile.data()+row*sw);
         }
         std::vector<uint32_t> rendered;
-        if(glass->render(tile,sw,sh,{pad,pad,w+pad,h+pad},float(dip(8)),
+        if(glass->render(tile,sw,sh,{pad,pad,w+pad,h+pad},float(radius),
                          app.glass,0.f,0.f,0.f,rendered)){
             pixels.resize(size_t(w)*h);
             for(int row=0;row<h;++row)
                 std::copy_n(rendered.data()+(row+pad)*sw+pad,w,pixels.data()+row*w);
         }
     }
-    if(!alternate){
+    if(!behind){
         auto bevel=rect;
         InflateRect(&bevel,dip(1),dip(1));
-        capsule(dc,bevel,dip(9),c.card);
+        capsule(dc,bevel,radius+dip(1),c.card);
     }
     gp::Graphics g(dc);
     g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
     gp::GraphicsPath frame;
-    outline(frame,rect,float(dip(8)));
+    outline(frame,rect,float(radius));
     if(!app.opaque&&!contrast&&pixels.size()==size_t(w)*h){
         gp::Bitmap image(w,h,w*4,PixelFormat32bppRGB,reinterpret_cast<BYTE*>(pixels.data()));
         gp::TextureBrush texture(&image,gp::WrapModeClamp);
@@ -67,6 +68,20 @@ void thumbnail(HDC dc,RECT bounds,Kind kind,bool large,bool alternate=false){
     constexpr float pi=3.14159265f;
     switch(Kind(i)){
     case Kind::Clock:
+        if(timer){
+            ring(29,29,21,3,soft);
+            gp::Pen arc(accent,3.5f);
+            arc.SetLineCap(gp::LineCapRound,gp::LineCapRound,gp::DashCapRound);
+            g.DrawArc(&arc,8.f,8.f,42.f,42.f,-90.f,236.f);
+            gp::Font font(L"Segoe UI",11.f,gp::FontStyleBold,gp::UnitPixel);
+            gp::SolidBrush white(ink);
+            gp::StringFormat format;
+            format.SetAlignment(gp::StringAlignmentCenter);
+            format.SetLineAlignment(gp::StringAlignmentCenter);
+            g.SetTextRenderingHint(gp::TextRenderingHintAntiAliasGridFit);
+            g.DrawString(L"05:00",-1,&font,gp::RectF(7.f,7.f,44.f,44.f),&format,&white);
+            break;
+        }
         if(alternate){
             gp::Font font(L"Segoe UI",14.f,gp::FontStyleBold,gp::UnitPixel);
             gp::SolidBrush white(ink);
@@ -166,8 +181,8 @@ void thumbnail(HDC dc,RECT bounds,Kind kind,bool large,bool alternate=false){
         break;}
     case Kind::Battery:{
         const auto charge=contrast?ink:Color(112,250,170);
-        const float x=large?(alternate?4.f:14.f):13.f,y=large?21.f:11.f;
-        const float length=large&&alternate?22.f:31.f;
+        const float x=large?(behind?4.f:14.f):13.f,y=large?21.f:11.f;
+        const float length=large&&behind?22.f:31.f;
         gp::GraphicsPath shell;
         outline(shell,{LONG(x),LONG(y),LONG(x+length),LONG(y+17)},4);
         gp::Pen edge(ink,1.4f);g.DrawPath(&edge,&shell);
@@ -182,57 +197,129 @@ void thumbnail(HDC dc,RECT bounds,Kind kind,bool large,bool alternate=false){
             line(60,39,98,39,2.3f,ink);line(60,46,85,46,1.6f,soft);
         }
         break;}
-    case Kind::Music:{
-        gp::LinearGradientBrush cover(gp::PointF(10,6),gp::PointF(20,23),Color(255,179,110),Color(237,60,130));
-        gp::GraphicsPath tile;
-        outline(tile,{7,6,25,24},4);
-        if(!contrast)g.FillPath(&cover,&tile);
-        line(13,18,13,12,1.45f,ink);line(19,17,19,11,1.45f,ink);line(13,12,19,11,1.45f,ink);
-        dot(12,18,1.7f,ink);dot(18,17,1.7f,ink);
-        line(30,11,73,11,3,ink);line(30,18,52,18,1.6f,soft);
-        constexpr float bars[]{3,5,1,4,2};
-        for(int n=0;n<5;++n)line(99.f+n*3,14-bars[n],99.f+n*3,14+bars[n],1.6f,ink);
-        line(8,30,99,30,2.7f,ink);line(8,36,64,36,1.7f,soft);
-        line(8,47,55,47,1.5f,soft);line(8,47,24,47,1.5f,ink);
-        dot(91,47,6,ink);
-        gp::SolidBrush opposite(rgb(contrast?c.ink:RGB(39,49,76)));
-        gp::PointF play[]={{89.5f,43.8f},{89.5f,50.2f},{94.f,47.f}};
-        g.FillPolygon(&opposite,play,3);
-        for(int d:{-1,1}){
-            gp::SolidBrush white(ink);
-            float px=91.f+16*d;
-            gp::PointF next[]={{px-2*d,44},{px-2*d,50},{px+2*d,47}};
-            g.FillPolygon(&white,next,3);line(px+2*d,44,px+2*d,50,1.1f,ink);
-        }
-        break;}
+    case Kind::Music:break; // Music is independent and has no stack control.
     }
 }
 
 void drawCatalog(HDC dc){
     capsule(dc,box(0,4,panelWidth,rowHeight*itemCount+2),dip(14),c.card,c.border);
     for(int i=0;i<itemCount;++i){
-        const int top=5+i*rowHeight;
+        const int center=rowCenter(i),top=center-rowHeight/2;
         const auto& item=catalog[i];
         if(i)solid(dc,{dip(149),dip(top),dip(539),dip(top)+1},c.border);
-        const bool large=int(item.first)<int(app.cards.size())&&app.state.wideAt(int(item.first));
+        const int index=int(item.first);
+        const auto& group=rowStack(i);
+        const int current=group.members[group.active];
+        const bool large=current<int(app.cards.size())&&app.state.wideAt(current);
+        const bool stacked=app.state.stacked(index);
+        const bool timeGroup=i==clockRow&&hasTimer();
+        const bool empty=group.pageCount()==0;
         const int width=large?96:46;
-        const int shift=item.first==Kind::Music?0:large?25:34;
+        const int shift=stacked?(large?25:34):0;
         const int x=(149-width-shift)/2;
-        if(shift)thumbnail(dc,box(x,top+14,width,46),item.second,large,true);
-        thumbnail(dc,box(x+shift,top+(shift?28:21),width,46),item.first,large);
-        text(dc,box(149,top+20,330,23),bold,c.ink,item.name);
+        const int lift=stacked?7:0;
+        auto sample=[&](RECT area,int page,bool behind){
+            const int member=group.members[page];
+            thumbnail(dc,area,app.state.kindAt(member),large,page!=0,behind,app.state.countdownAt(member));
+        };
+        if(stacked)sample(box(x,center-23-lift,width,46),group.nextPage(1),true);
+        const auto front=box(x+shift,center-23+lift,width,46);
+        if(empty)capsule(dc,front,dip(8),c.canvas,c.border);
+        else sample(front,group.active,false);
+        std::wstring heading=timeGroup?L"时钟与倒计时":item.name;
+        const int textWidth=i==weatherRow?162:timeGroup?106:stacked?330:210;
         if(i==weatherRow){
+            heading+=L"  "+std::to_wstring(group.active+1)+L" / "+std::to_wstring(group.members.size());
             paintedWeather=weatherTitle();
-            text(dc,box(149,top+45,162,23),captionFont,c.secondary,paintedWeather);
+            text(dc,box(149,center+1,textWidth,23),captionFont,c.secondary,paintedWeather);
+        }else if(timeGroup){
+            const std::wstring detail=empty?L"已全部移除":
+                (stacked?L"当前 · ":L"固定 · ")+pageName(i);
+            text(dc,box(149,center+1,textWidth,23),captionFont,c.secondary,detail);
         }else{
-            text(dc,box(149,top+45,330,23),captionFont,c.secondary,item.detail);
+            const std::wstring detail=stacked?item.detail:
+                (empty?L"已移除，在「常规」恢复":L"固定显示 · ")+pageName(i);
+            text(dc,box(149,center+1,textWidth,23),captionFont,c.secondary,detail);
+        }
+        text(dc,box(149,center-24,textWidth,23),bold,c.ink,heading);
+    }
+}
+
+// Calculate the same anchored and automatically packed rectangles as the
+// desktop. No window capture or widget content goes into a layout preview.
+struct ProfileScreen {
+    MONITORINFOEXW info{};
+    UINT dpi=96;
+};
+std::vector<ProfileScreen> profileScreens()const{
+    std::vector<ProfileScreen> screens;
+    screens.reserve(maxCards);
+    EnumDisplayMonitors(nullptr,nullptr,[](HMONITOR monitor,HDC,LPRECT,LPARAM data)->BOOL{
+        auto& list=*reinterpret_cast<std::vector<ProfileScreen>*>(data);
+        ProfileScreen screen;
+        screen.info.cbSize=sizeof(screen.info);
+        if(!GetMonitorInfoW(monitor,&screen.info)||IsRectEmpty(&screen.info.rcWork))return TRUE;
+        UINT x=96,y=96;
+        if(SUCCEEDED(GetDpiForMonitor(monitor,MDT_EFFECTIVE_DPI,&x,&y)))screen.dpi=x;
+        list.push_back(screen);
+        if(screen.info.dwFlags&MONITORINFOF_PRIMARY)std::swap(list.front(),list.back());
+        return list.size()<maxCards;
+    },LPARAM(&screens));
+    return screens;
+}
+int profilePreview(HDC dc,RECT bounds,const Profile& saved,
+                   const std::vector<ProfileScreen>& screens,bool selected){
+    State model;
+    model.apply(saved);
+    const int total=cardCount+int(saved.extras.size());
+    int visible=0;
+    std::array<RECT,maxCards> occupied{};
+    RECT dockArea{};
+    if(IsWindowVisible(app.dock))GetWindowRect(app.dock,&dockArea);
+    for(bool placed:{true,false}){
+        for(int i=0;i<total;++i){
+            const auto& slot=model.slot(i);
+            if(!slot.visible||slot.placed!=placed)continue;
+            ++visible;
+            if(screens.empty())continue;
+            auto screen=std::find_if(screens.begin(),screens.end(),[&](const ProfileScreen& item){
+                return slot.monitor==item.info.szDevice;
+            });
+            if(screen==screens.end())screen=screens.begin();
+            auto layout=measure(screen->info.rcWork,screen->dpi,model,model.kindAt(i));
+            layout.w=px(layout.scale*(model.wideAt(i)?wide:side));
+            const POINT at=placed?layout.position(int(model.kindAt(i)),slot):
+                layout.available(layout.fixedPosition(i,model),occupied,dockArea);
+            occupied[i]=layout.rect(at);
         }
     }
+    if(screens.empty())return visible;
+    RECT desktop{};
+    for(const auto& screen:screens)UnionRect(&desktop,&desktop,&screen.info.rcWork);
+    const double scale=std::min(double(bounds.right-bounds.left)/(desktop.right-desktop.left),
+                                double(bounds.bottom-bounds.top)/(desktop.bottom-desktop.top));
+    const auto x=[&](LONG v){return LONG(std::lround((bounds.left+bounds.right+
+        (2.*v-desktop.left-desktop.right)*scale)*.5));};
+    const auto y=[&](LONG v){return LONG(std::lround((bounds.top+bounds.bottom+
+        (2.*v-desktop.top-desktop.bottom)*scale)*.5));};
+    for(const auto& screen:screens){
+        const auto r=screen.info.rcWork;
+        capsule(dc,{x(r.left),y(r.top),x(r.right),y(r.bottom)},dip(4),
+                selected?c.hover:c.canvas,selected?c.accent:c.border);
+    }
+    for(int i=0;i<total;++i){
+        const auto r=occupied[i];
+        if(IsRectEmpty(&r))continue;
+        const LONG left=x(r.left),top=y(r.top);
+        const RECT tile{left,top,std::max(left+2,x(r.right)),std::max(top+2,y(r.bottom))};
+        capsule(dc,tile,dip(1),selected?c.accent:c.secondary);
+    }
+    return visible;
 }
 
 void drawCatalogControl(HDC dc,RECT r,int id,bool active,bool hot,bool down,COLORREF base){
     if(isToggle(id)){
-        const bool on=app.shown(int(catalog[id-ToggleGroup].first));
+        const bool on=rowStack(id-ToggleStack).enabled;
         const int w=dip(35),h=dip(20),x=(r.right-w)/2,y=(r.bottom-h)/2;
         const int inset=dip(2),d=h-2*inset,thumb=d+(down?dip(4):0);
         const auto off=contrast?c.card:dark?RGB(100,100,105):RGB(192,193,198);
@@ -257,8 +344,8 @@ void drawCatalogControl(HDC dc,RECT r,int id,bool active,bool hot,bool down,COLO
         const float dy=4.5f*dpi/96.f,dx=dy*(id==PagePrev?-.5f:.5f);
         g.DrawLine(&pen,x-dx,y-dy,x+dx,y);g.DrawLine(&pen,x+dx,y,x-dx,y+dy);
     }else{
-        const auto& city=app.state.cityAt(app.activeCard(weatherIndex));
-        PCWSTR label=city.empty()?L"选择城市…":L"更换城市…";
+        wchar_t label[32]{};
+        GetWindowTextW(child(id),label,32);
         text(dc,r,body,ink,label,DT_CENTER);
     }
 }

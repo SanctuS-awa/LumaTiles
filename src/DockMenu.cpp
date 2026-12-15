@@ -22,9 +22,9 @@ void App::trayIcon(){
     tray.hIcon=nullptr;
     if(trayImage)DestroyIcon(trayImage);
 }
-void App::notify(const wchar_t* message){
+void App::notify(const wchar_t* message,bool sound){
     auto info=tray;
-    info.uFlags=NIF_INFO;info.dwInfoFlags=NIIF_INFO|NIIF_NOSOUND;
+    info.uFlags=NIF_INFO;info.dwInfoFlags=NIIF_INFO|(sound?0:NIIF_NOSOUND);
     wcscpy_s(info.szInfoTitle,L"LumaTiles");
     wcsncpy_s(info.szInfo,message,_TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY,&info);
@@ -104,7 +104,7 @@ void App::remove(int i){
 }
 void App::open(int index){
     if(blocked()||modal)return;
-    if(!count()){choose(false);return;}
+    if(!count()){choose(true);return;}
     if(index<0||index>=count())return;
     hideTip();
     const auto path=config.paths[index];
@@ -151,8 +151,8 @@ void App::menu(POINT p,int index,bool fromTray){
     option(100,L"LumaTiles 设置…(&P)");
     if(config.hidden)option(9,L"显示程序坞(&D)");
     else option(101,L"隐藏程序坞(&H)");
-    option(3,L"添加应用…(&A)");
-    option(4,L"已安装的应用…(&I)");
+    option(4,L"添加应用…(&A)");
+    option(3,L"浏览文件…(&I)");
     line();
     const wchar_t* measurements[]={L"紧凑(&1)",L"标准(&2)",L"大号(&3)"};
     for(int i=0;i<3;i++){

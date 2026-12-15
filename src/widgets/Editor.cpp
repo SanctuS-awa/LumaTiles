@@ -42,13 +42,14 @@ const std::wstring& Card::city()const{
 int Card::editAction(POINT local)const{
     if(!app->editing)return None;
     const float x=(local.x-layout.pad)/layout.scale,y=(local.y-layout.pad)/layout.scale;
-    if((x-6)*(x-6)+(y-6)*(y-6)<=13*13)return HideGroup;
+    if((x-6)*(x-6)+(y-6)*(y-6)<=13*13)return HideCard;
     if(resizable(view.kind)&&std::abs(y-(side-3))<=13&&std::abs(x-((view.wideCard?wide:side)-19))<=23)
         return ChangeWidth;
     return None;
 }
 
 bool App::visibleKind(Kind kind)const{
+    if(state.desktopHidden)return false;
     for(const auto& c:cards)if(c.view.kind==kind&&state.slot(c.index).visible)return true;
     return false;
 }
@@ -57,6 +58,7 @@ void App::createCard(int index,Kind kind){
     if(append)cards.emplace_back();
     auto& c=cards.at(index);
     c.app=this;c.index=index;c.id=int(kind);c.view.kind=kind;c.weather.index=index;
+    c.view.countdown=state.countdownAt(index);
     if(index>=cardCount)c.weather.deferRefresh=weather.deferRefresh;
     try{
         const auto title=titleFor(index,kind);
@@ -77,12 +79,10 @@ void App::createCard(int index,Kind kind){
 void App::beginEditing(){
     if(awake&&!locked&&!modal&&!fullscreen)PostMessageW(dock,WM_COMMAND,EditDesktop,0);
 }
-void App::embedEditor(HWND parent,RECT bounds,int dpi,bool profiles){
+void App::editInPlace(HWND parent){
     if(!awake||locked||modal||fullscreen)return;
-    if(editing){
-        library.open(*this,parent,bounds,dpi,profiles);
-        return;
-    }
+    editorHost=parent;
+    if(editing)return;
     editing=true;
     if(raised){
         raised=false;
@@ -96,6 +96,10 @@ void App::embedEditor(HWND parent,RECT bounds,int dpi,bool profiles){
         c.view.hovered=c.view.pressed=c.view.focus=None;
         c.keyMode=c.over=false;c.dirty=true;
     }
+}
+void App::embedEditor(HWND parent,RECT bounds,int dpi,bool profiles){
+    editInPlace(parent);
+    if(!editing)return;
     library.open(*this,parent,bounds,dpi,profiles);
     if(!library.hwnd){
         editing=false;
@@ -103,6 +107,7 @@ void App::embedEditor(HWND parent,RECT bounds,int dpi,bool profiles){
     }
 }
 void App::endEditing(bool notify,bool keepPanel){
+    editorHost=nullptr;
     if(!editing){if(!keepPanel&&library.hwnd)library.close();return;}
     for(auto& c:cards){
         if(c.held)c.closeGesture(false);
@@ -162,7 +167,7 @@ App::Placement App::placement(Kind kind,bool large,POINT screen,int moving){
     auto widths=state.doubleWidth;
     if(moving<cardCount)
         widths[int(kind)]=widthFor(kind,large);
-    const int g=state.stackOf(moving);
+    const int g=state.groupOf(moving);
     if(g>=0)for(int i:state.stacks[g].members)if(i<cardCount)widths[i]=large;
     const bool musicVisible=kind==Kind::Music||state.slots[int(Kind::Music)].visible;
     l=measure(mi.rcWork,dpi,state.zoom,int(kind),musicVisible,widths);
@@ -207,10 +212,10 @@ void App::commitPlacement(int index,const Placement& dest){
 }
 void App::previewMove(Card& c,POINT screen,bool commit){
     auto dest=placement(c.view.kind,c.view.wideCard,screen,c.index);
-    if(!PtInRect(&dest.layout.work,screen)||overWindow(GetAncestor(library.hwnd,GA_ROOT),screen))dest.plan.valid=false;
+    if(!PtInRect(&dest.layout.work,screen)||overWindow(editorHost,screen))dest.plan.valid=false;
     if(commit){
         grid.hide();
-        if(dest.plan.valid)commitPlacement(c.index,dest);
+        if(dest.plan.valid){rememberLayout(state.capture(L""));commitPlacement(c.index,dest);}
         else {c.place();library.message(L"请拖到桌面的空位或其他卡片上");}
         return;
     }
@@ -231,6 +236,7 @@ void App::resizeWidget(int index){
         else warn(L"空间不足，请先移动卡片");
         return;
     }
+    rememberLayout(state.capture(L""));
     resizeStack(index,large);
     c.view.hovered=None;
     commitPlacement(index,dest);
@@ -263,7 +269,19 @@ void App::applyProfile(int index){
     });
     PostMessageW(root(),WM_NULL,0,0);
 }
-void App::restoreProfile(const Profile& profile){
+void App::rememberLayout(Profile prior){
+    if(undoLayouts.size()==12)undoLayouts.pop_front();
+    undoLayouts.push_back(std::move(prior));
+}
+void App::undoLayout(){
+    if(!awake||modal||locked||undoLayouts.empty())return;
+    // Rebuild native windows outside the current message or render callback.
+    editorChanges.emplace_back([this]{
+        if(!modal&&!locked&&!undoLayouts.empty())restoreProfile(undoLayouts.back(),true);
+    });
+    PostMessageW(root(),WM_NULL,0,0);
+}
+void App::restoreProfile(const Profile& profile,bool undo){
     for(auto& c:cards){
         c.elastic.reset();
         if(c.edit)c.finishEntry(true,false);
@@ -294,8 +312,12 @@ void App::restoreProfile(const Profile& profile){
         if(editing)library.message(L"未能载入这套布局");
         return;
     }
+    if(undo)undoLayouts.pop_back();
+    else rememberLayout(prior);
+    for(auto& group:state.stacks)
+        cards[group.members.front()].timing.manual(GetTickCount64());
     save();
-    if(editing)library.message(L"已应用布局");
+    if(editing)library.message(undo?L"已撤销上一步":L"已应用布局");
 }
 void App::deleteProfile(int index){
     if(!editing||modal||locked||index<0||index>=int(state.profiles.size()))return;

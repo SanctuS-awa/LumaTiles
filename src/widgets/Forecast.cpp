@@ -22,7 +22,7 @@ struct Http {
     ~Http(){WinHttpCloseHandle(value);}
 };
 std::wstring get(const wchar_t* host,const std::wstring& path){
-    Http session(WinHttpOpen(L"LumaTiles/0.1.3",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    Http session(WinHttpOpen(L"LumaTiles/0.1.4",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
     require(WinHttpSetTimeouts(session.value,4500,5500,5500,8000));
     Http conn(WinHttpConnect(session.value,host,INTERNET_DEFAULT_HTTPS_PORT,0));

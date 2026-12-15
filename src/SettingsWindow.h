@@ -20,12 +20,28 @@ class SettingsWindow {
         Theme=1230, Accent=1240, Back=1250, Forward, Search, Zoom, ClearSearch,
         WidgetTab=1300, FinishEditing=1305, WidthChoice=1310,
         DateGrid=1320, DatePrevious, DateNext, DateToday, DateTitle, DateSave,
-        DateCancel, DateList, DateRemove, DateEdit
+        DateCancel, DateList, DateRemove, DateEdit,
+        Component=1400, Countdown=1405, LoginStart, DetailBack=1410, DetailVisible,
+        DetailStack, Narrow, Wide, DetailAction, Undo=1416, DetailPrevious, DetailNext,
+        TileMaterial=1420, FollowMaterial, TileInk=1422, DetailClock=1430,
+        DetailRefresh=1440, DetailClear, DetailLyrics, DetailDate, DetailWeatherInfo
     };
     enum Page { Look, Dock, Apps, Widgets, All };
-    enum class Style { Button, Primary, Link, Segment, Switch, Danger, Nav, Caption, Preview, Swatch, Scheme, Slider, History, Tint, Calendar };
+    enum class Style { Button, Primary, Link, Segment, Switch, Danger, Nav, Caption, Preview, Swatch, Scheme, Slider, History, Tint, Calendar, Disclosure };
     enum WidgetPane { General, Catalog, Profiles, Sizes, Dates };
     WidgetPane widgetPane=General;
+    Page lastPage=Widgets;
+    bool editingDesktop=false;
+    int detail=-1;
+    int detailIndex()const{return detail<0?0:widgetRows[detail].index;}
+    int detailKind()const;
+    bool detailControl(int id)const;
+    void updateDetails();
+    void drawDetails(HDC dc);
+    void leaveDetail();
+    bool detailCommand(int id);
+    void previewTile(int percent);
+    bool searchPage(Page section,PCWSTR query,WidgetPane* pane=nullptr,int* row=nullptr)const;
     static bool isWidgetTab(int id){return id>=WidgetTab&&id<FinishEditing;}
     bool libraryPane()const{return widgetPane==Catalog||widgetPane==Profiles;}
     struct WidgetRow { int index,mid; PCWSTR title,icon; COLORREF hue; };
@@ -166,6 +182,8 @@ public:
     ~SettingsWindow();
     bool show();
     void focusLibrary();
+    void editDesktop();
+    void showComponent(int row);
     void leaveLibrary();
     void focusMaterial();
     void close();

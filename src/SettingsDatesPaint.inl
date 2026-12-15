@@ -15,7 +15,7 @@ void SettingsWindow::drawWidgetPane(HDC out){
     if(widgetPane==Sizes){
         text(250,72,245,30,L"组件尺寸",heading,c.ink);
         card(contentX,contentW,380);
-        constexpr PCWSTR descriptions[][2]={{L"表盘或数字时钟",nullptr},
+        const PCWSTR descriptions[][2]={{L"表盘或数字时钟",nullptr},
             {L"紧凑月历与清单",L"可显示特殊日期列表与较长的事项"},
             {L"当前天气与高低温",L"当前天气与六小时预报"},
             {L"当前用量与电量",L"资源用量趋势与电池状态"},
@@ -31,7 +31,7 @@ void SettingsWindow::drawWidgetPane(HDC out){
             if(i==0||i==4)
                 text(565,mid-14,216,28,wide?L"固定为 1 × 2":L"固定为 1 × 1",body,c.muted,DT_RIGHT);
         }
-        text(251,495,550,27,L"同组的所有页面使用相同尺寸。要一起放大或缩小桌面组件，请到「常规」调整整体缩放。",captionFont,c.muted);
+        text(251,495,550,27,L"同组的卡片共用尺寸。整体缩放可在「常规」中调整。",captionFont,c.muted);
         return;
     }
     text(250,72,260,30,editingDate<0?L"标记日期":L"编辑日期",heading,c.ink);

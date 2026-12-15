@@ -93,12 +93,17 @@ void Card::draw(){
     POINT origin{};ClientToScreen(hwnd,&origin);
     RECT bounds=bg->bounds();OffsetRect(&bounds,-origin.x,-origin.y);
     const auto& state=app->state;
-    auto f=pose.snapshot(app->glass,layout.width(),layout.height(),bounds,true,!texture,shape);
+    auto glass=app->glass;
+    const int strength=app->previewKind==id?app->previewGlass:state.tileGlass[id];
+    if(strength>=0)glass.applyGlassPercent(strength);
+    const int ink=state.tileInk[id]<0?state.inkMode:state.tileInk[id];
+    auto f=pose.snapshot(glass,layout.width(),layout.height(),bounds,true,!texture,shape);
     StackVisual stack{};
     const int group=state.stackOf(index);
     if(group>=0){
         const auto& pages=state.stacks[group];
-        stack.count=int(pages.members.size());stack.page=pages.active;
+        stack.count=pages.pageCount();stack.page=0;
+        for(int page=0;page<pages.active;++page)if(pages.included(page))++stack.page;
         stack.hover=dragged?0.f:pose.motion.light.x;
         if(previousPage&&!app->reduced&&!app->contrast){
             const auto now=GetTickCount64();
@@ -128,7 +133,7 @@ void Card::draw(){
     view.contrast=app->contrast;
     // Readability is a foreground concern. Nothing below changes the glass.
     if(!texture)view.light=false;
-    else if(state.inkMode)view.light=state.inkMode==1;
+    else if(ink)view.light=ink==1;
     else view.light=bg->lightBehind(layout.rect(pos),view.light);
     view.editing=app->editing;
     view.digital=digital();
@@ -172,14 +177,16 @@ void Card::draw(){
         SetPropW(hwnd,L"SystemRam",HANDLE(INT_PTR(1+view.telemetry.load().memory)));
         SetPropW(hwnd,L"SystemGpu",HANDLE(INT_PTR(1+view.telemetry.load().gpu)));
         SetPropW(hwnd,L"PowerState",HANDLE(INT_PTR(1+int(view.telemetry.battery.presence))));
-        SetPropW(hwnd,L"GlassPreset",HANDLE(INT_PTR(app->glass.preset+1)));
-        SetPropW(hwnd,L"GlassPercent",HANDLE(INT_PTR(app->glass.glassPercent()+1)));
+        SetPropW(hwnd,L"GlassPreset",HANDLE(INT_PTR(glass.preset+1)));
+        SetPropW(hwnd,L"GlassPercent",HANDLE(INT_PTR(glass.glassPercent()+1)));
     }
     if(view.kind==Kind::Calendar&&app->test){
         if(view.hovered<None)SetPropW(hwnd,L"DateHover",HANDLE(INT_PTR(None-view.hovered)));
         else RemovePropW(hwnd,L"DateHover");
     }
+    if(view.countdown&&app->test)SetPropW(hwnd,L"TimerDraft",HANDLE(INT_PTR(view.timerDraft+1)));
     if(view.kind==Kind::Tasks && app->test){
+        SetPropW(hwnd,L"TaskFirstRow",HANDLE(INT_PTR(view.firstTask+1)));
         if(view.effects.empty())RemovePropW(hwnd,L"TaskEffect");
         else SetPropW(hwnd,L"TaskEffect",HANDLE(INT_PTR(1+view.effects.back().progress*1000)));
         if(edit)SetPropW(hwnd,L"TaskEntryLength",HANDLE(INT_PTR(view.entry.text.size()+1)));
@@ -214,7 +221,7 @@ void Card::draw(){
         }
         else {
             const auto status=v.loading?L"正在更新":!v.error.empty()?v.error.c_str():v.valid?L"已更新":
-                v.city.empty()?L"选择城市":L"等待手动刷新";
+                v.city.empty()?L"未设置城市":L"等待手动刷新";
             if(weatherStatus!=status){
                 weatherStatus=status;
                 SetWindowTextW(hwnd,(std::wstring(L"天气 · ")+status).c_str());
@@ -230,6 +237,7 @@ bool Card::inside(POINT p)const{
 int Card::target(POINT p)const{
     if(app->editing)return editAction(p);
     if(!inside(p))return None;
+    if(id==0&&!view.countdown&&app->state.groupOf(index)>=0&&!app->state.stacked(index))return None;
     const float zoom=pose.zoomAt(view.pressure);
     return hit(app->state,view,(p.x-pose.x-depth.shiftX)/zoom+shape.width*.5f,
                (p.y-pose.y-depth.shiftY)/zoom+shape.height*.5f);
@@ -309,6 +317,7 @@ void Card::closeGesture(bool commit){
                 if(free.x==pos.x&&free.y==pos.y)place();
                 else moveTo(free);
             }
+            app->rememberLayout(app->state.capture(L""));
             layout.remember(pos,app->state.slot(index),info.szDevice);
             app->save();
         }else place();
@@ -328,13 +337,27 @@ void Card::page(int amount){
     dirty=true;
 }
 void Card::activate(int action){
-    if(action==HideGroup||action==ChangeWidth){command(action);return;}
+    if(action==HideCard||action==ChangeWidth){command(action);return;}
+    if(view.countdown&&action>=TimerToggle&&action<=TimerLast){
+        if(view.timerDraft>=0){
+            if(action>=TimerHourUp){
+                view.timerDraft=Countdown::roll(view.timerDraft,(action-TimerHourUp)%3,action<TimerHourDown?1:-1);
+            }else if(action==TimerReset)view.timerDraft=-1;
+            else if(view.timerDraft>0)app->countdownAction(action,std::exchange(view.timerDraft,-1));
+        }else if(action==TimerReset&&view.timer.phase==TimerPhase::Ready){
+            view.timerDraft=view.timer.duration;
+        }else app->countdownAction(action);
+        if(keyMode&&view.timerDraft<0)view.focus=TimerToggle;
+        view.hovered=None;
+        dirty=true;
+        return;
+    }
+    if(id==2&&action>=EditTaskBase){command(EditItem,action-EditTaskBase);return;}
     if(view.kind==Kind::Music){app->music.action(*app,action,hwnd);return;}
     if(id==2&&action>=0&&action<Add)action=commitOtherEntries(action);
     if(action==Add)command(AddItem);
     else if(action==TaskSave||action==TaskCancel)finishEntry(action==TaskSave);
     else if(action==ToggleClock)command(ToggleDisplay);
-    else if(action==WeatherCity)command(ChooseCity);
     else if(action==Today)page(-view.monthDelta);
     else if(action==Previous)page(-1);
     else if(action==Next)page(1);
@@ -346,6 +369,9 @@ void Card::activate(int action){
     }
 }
 void Card::keyboard(WPARAM v){
+    if(v==VK_ESCAPE&&view.timerDraft>=0){
+        closeGesture(false);view.timerDraft=-1;view.focus=keyMode?TimerToggle:None;dirty=true;return;
+    }
     if(v==VK_ESCAPE){closeGesture(false);view.focus=None;keyMode=false;dirty=true;restoreFocus();return;}
     if(!keyMode || held || app->modal)return;
     if(v==VK_RETURN||v==VK_SPACE){activate(view.focus);return;}
@@ -357,7 +383,10 @@ void Card::keyboard(WPARAM v){
     const int step=(v==VK_LEFT||v==VK_UP||(v==VK_TAB&&GetKeyState(VK_SHIFT)<0))?-1:
                    (v==VK_RIGHT||v==VK_DOWN||v==VK_TAB)?1:0;
     if(!step)return;
-    if(view.kind==Kind::Music){
+    if(view.countdown){
+        const int n=view.timerDraft>=0?TimerLast-TimerToggle+1:2;
+        view.focus=TimerToggle+(view.focus-TimerToggle+step+n)%n;
+    }else if(view.kind==Kind::Music){
         const auto& t=view.music.track;
         auto enabled=[&](int action){
             return action==MusicLyrics||(action==MusicPlay?t.canToggle:action==MusicPrev?t.canPrev:t.canNext);
@@ -427,14 +456,22 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
     case WM_RBUTTONUP:{
         if(edit)return 0;
         if(held){closeGesture(false);return 0;}
-        const int task=target(p);ClientToScreen(hwnd,&p);menu(p,task);return 0;}
+        const int task=target(p);ClientToScreen(hwnd,&p);menu(p,task>=EditTaskBase?task-EditTaskBase:task);return 0;}
     case WM_MOUSEWHEEL:
-        if(edit||!a.state.slot(index).visible)return 0;
+        if(edit||a.state.desktopHidden||!a.state.slot(index).visible)return 0;
         if(!a.modal&&!held){
             wheel+=GET_WHEEL_DELTA_WPARAM(wp);
             if(std::abs(wheel)>=WHEEL_DELTA){
                 const int steps=-wheel/WHEEL_DELTA;wheel%=WHEEL_DELTA;
-                if(!(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)&&a.cycleStack(index,steps<0?-1:1))return 0;
+                if(view.countdown&&view.timerDraft>=0&&!a.editing){
+                    POINT local=p;ScreenToClient(hwnd,&local);
+                    const int col=std::clamp(int(((local.x-layout.pad)/layout.scale-12.f)/48.f),0,2);
+                    view.timerDraft=Countdown::roll(view.timerDraft,col,-steps);
+                    dirty=true;return 0;
+                }
+                const bool shift=(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)!=0;
+                const bool scrollList=id==2&&a.state.tasks.size()>4;
+                if((shift==scrollList)&&a.cycleStack(index,steps<0?-1:1))return 0;
                 if(!a.editing)page(steps);
             }
         }
@@ -454,7 +491,7 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
             else finishEntry(wp==1);
         }
         return 0;
-    case WM_CLOSE:if(!a.modal)command(HideGroup);return 0;
+    case WM_CLOSE:if(!a.modal)command(HideCard);return 0;
     case changed:a.restoreDesktop();return 0;
     case WM_SIZE:
         if(wp==SIZE_MINIMIZED&&a.state.slot(index).visible)

@@ -5,6 +5,7 @@
 #include <commctrl.h>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <shellscalingapi.h>
 #include <algorithm>
 #include <cwctype>
 #include <stdexcept>
@@ -13,9 +14,10 @@
 namespace widgets {
 namespace {
 constexpr wchar_t panelClass[]=L"LumaTiles.Library";
-constexpr int panelWidth=560, rows=6, profileHeight=57, rowHeight=88;
+constexpr int panelWidth=560, rows=6, profileHeight=57, rowHeight=110;
+constexpr int rowCenter(int i){return 5+i*rowHeight+rowHeight/2;}
 enum Control { Name=5050, Save, LayoutRow=5060, Back=5080, Forward,
-               ToggleGroup=5100, PagePrev=5122, PageNext, PageCity=5128 };
+               ToggleStack=5100, PagePrev=5122, PageNext, PageCity=5128, ChangePage=5140, ClockPrev=5144 };
 struct CatalogItem {
     Kind first,second;
     PCWSTR name,detail;
@@ -24,12 +26,13 @@ constexpr CatalogItem catalog[]={
     {Kind::Clock,Kind::Clock,L"表盘与数字时钟",L"点按时钟或滚动切换显示方式"},
     {Kind::Calendar,Kind::Tasks,L"日历与提醒事项",L"特殊日期优先显示日历，平时有待办就显示清单"},
     {Kind::Weather,Kind::Weather,L"多城市天气",L""},
-    {Kind::System,Kind::Battery,L"系统状态与电池",L"低电量或接通电源时显示电池"},
-    {Kind::Music,Kind::Music,L"网易云音乐",L"显示歌词、封面和播放控制"}
+    {Kind::System,Kind::Battery,L"系统状态与电池",L"低电量或接通电源时显示电池"}
 };
 constexpr int itemCount=int(std::size(catalog));
+constexpr int clockRow=0;
 constexpr int weatherIndex=int(Kind::Weather);
 constexpr int weatherRow=2;
+static_assert(catalog[clockRow].first==Kind::Clock&&ChangePage+itemCount<=ClockPrev);
 static_assert(catalog[weatherRow].first==Kind::Weather);
 constexpr UINT_PTR clearMessage=1;
 
@@ -104,7 +107,8 @@ void text(HDC dc,RECT r,HFONT font,COLORREF ink,const std::wstring& str,UINT ali
     DrawTextW(dc,str.c_str(),int(str.size()),&r,align|DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER|DT_NOPREFIX);
     SelectObject(dc,old);
 }
-bool isToggle(int id){return id>=ToggleGroup&&id<ToggleGroup+itemCount;}
+bool isToggle(int id){return id>=ToggleStack&&id<ToggleStack+itemCount;}
+bool isChangePage(int id){return id>=ChangePage&&id<ChangePage+itemCount&&id!=ChangePage+weatherRow;}
 bool isRow(int id){return id>=LayoutRow&&id<LayoutRow+2*rows;}
 }
 
@@ -112,6 +116,7 @@ struct Library::Panel {
 
     App& app;
     HWND& window;
+    std::wstring& draft;
     ULONG_PTR token{};
     HFONT body{},bold{},captionFont{};
     HBRUSH field{};
@@ -121,13 +126,15 @@ struct Library::Panel {
     int dpi=96,offset=0,confirm=-1,material=-1,theme=0,accentIndex=0;
     RECT paneBounds{};
     bool profiles=false,dark=false,contrast=false,ready=false,opaque=false,composing=false;
+    // Square and wide previews share the same sizes in both modes.
     std::array<std::array<std::vector<uint32_t>,kindCount>,2> samples;
     std::unique_ptr<dock::ControlGlass> glass;
     ID3D11Device* graphicsDevice{};
     HWND hovered{};
-    std::wstring notice,paintedWeather;
+    std::wstring notice,paintedWeather,nameError,selectedName;
+    int matchingProfile=-1;
 
-    Panel(Library& library,App& host):app(host),window(library.hwnd){}
+    Panel(Library& library,App& host):app(host),window(library.hwnd),draft(library.profileDraft){}
     ~Panel(){
         releaseFonts();
         if(token)gp::GdiplusShutdown(token);
@@ -136,21 +143,47 @@ struct Library::Panel {
     RECT box(int x,int y,int w,int h)const{return {dip(x),dip(y),dip(x+w),dip(y+h)};}
     HWND child(int id)const{return GetDlgItem(window,id);}
     int count()const{return int(app.state.profiles.size());}
-    std::wstring weatherTitle()const{
-        const auto& state=app.state;
-        const int index=app.activeCard(weatherIndex);
-        const int group=state.stackOf(weatherIndex);
-        std::wstring prefix;
-        if(group>=0){
-            const auto& stack=state.stacks[group];
-            prefix=std::to_wstring(stack.active+1)+L" / "+std::to_wstring(stack.members.size())+L"  ·  ";
+    const Stack& rowStack(int row)const{
+        return app.state.stacks.at(app.state.groupOf(int(catalog[row].first)));
+    }
+    int pageAt(int row,int offsetBy=0)const{
+        const auto& group=rowStack(row);
+        const int count=int(group.members.size());
+        return (group.active+offsetBy+count)%count;
+    }
+    bool hasTimer()const{return rowStack(clockRow).hasCountdown();}
+    std::wstring pageName(int row,int offsetBy=0)const{
+        const int page=pageAt(row,offsetBy);
+        if(row==weatherRow){
+            const auto& city=app.state.cityAt(rowStack(row).members[page]);
+            return city.empty()?L"尚未选择城市":city;
         }
+        if(row==clockRow)return app.state.countdownAt(rowStack(row).members[page])?L"倒计时":page?L"数字时钟":L"表盘";
+        return labels[int(page?catalog[row].second:catalog[row].first)];
+    }
+    std::wstring changeLabel(int row,int direction=1)const{
+        return (rowStack(row).included(pageAt(row,direction))?L"改为":L"恢复")+pageName(row,direction);
+    }
+    std::wstring arrowLabel(int direction)const{
+        const bool restore=!rowStack(weatherRow).included(pageAt(weatherRow,direction));
+        return std::wstring(restore?L"恢复":L"切换到")+(direction<0?L"上一个城市":L"下一个城市");
+    }
+    std::wstring stackLabel(int row)const{
+        const auto& group=rowStack(row);
+        const auto label=std::wstring(row==clockRow&&hasTimer()?L"时钟与倒计时":catalog[row].name)+L"智能叠放";
+        if(!group.pageCount())return label+L"，已全部移除";
+        return label+(app.state.stacked(int(catalog[row].first))?L"，当前页为":L"，固定显示")+pageName(row);
+    }
+    std::wstring weatherTitle()const{
+        const auto& group=rowStack(weatherRow);
+        if(!group.pageCount())return L"已全部移除，用箭头恢复";
+        const int index=app.activeCard(weatherIndex);
+        const std::wstring prefix=app.state.stacked(weatherIndex)?L"":L"固定显示 · ";
         if(index>=int(app.cards.size()))return prefix;
         const auto& weather=app.cards[index].view.weather;
         if(weather.loading)return prefix+L"查询中…";
         if(!weather.error.empty())return prefix+weather.error;
-        const auto& city=state.cityAt(index);
-        return prefix+(city.empty()?L"尚未选择城市":city);
+        return prefix+pageName(weatherRow);
     }
     void releaseFonts(){
         for(auto f:{body,bold,captionFont})if(f)DeleteObject(f);
@@ -210,18 +243,19 @@ struct Library::Panel {
             if(!w||!SetWindowSubclass(w,subclass,1,DWORD_PTR(this)))throw std::runtime_error("library control");
         };
         for(int i=0;i<itemCount;++i){
+            if(i==clockRow)button(ClockPrev,changeLabel(i,-1));
             if(i==weatherRow){
-                button(PagePrev,L"上一个城市");button(PageNext,L"下一个城市");
+                button(PagePrev,arrowLabel(-1));button(PageNext,arrowLabel(1));
                 button(PageCity,L"选择城市");
-            }
-            button(ToggleGroup+i,std::wstring(L"显示")+catalog[i].name);
+            }else button(ChangePage+i,changeLabel(i));
+            button(ToggleStack+i,stackLabel(i));
         }
-        auto edit=CreateWindowExW(0,L"EDIT",nullptr,WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,
+        auto edit=CreateWindowExW(0,L"EDIT",draft.c_str(),WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,
             0,0,1,1,window,HMENU(Name),instance,nullptr);
         if(!edit||!SetWindowSubclass(edit,subclass,1,DWORD_PTR(this)))throw std::runtime_error("layout name");
         SendMessageW(edit,EM_SETLIMITTEXT,maxProfileName,0);
-        SendMessageW(edit,EM_SETCUEBANNER,FALSE,LPARAM(L"输入布局名称"));
-        button(Save,L"保存当前布局");
+        SendMessageW(edit,EM_SETCUEBANNER,FALSE,LPARAM(L"为当前桌面命名"));
+        button(Save,L"保存布局");
         for(int i=0;i<rows;++i){
             button(LayoutRow+2*i,L"应用");button(LayoutRow+2*i+1,L"删除");
         }
@@ -234,7 +268,7 @@ struct Library::Panel {
            opaque==app.opaque&&contrast==app.contrast&&material==app.glass.glassPercent()){
             // Asynchronous weather searches don't necessarily change the saved layout.
             if(!profiles&&weatherTitle()!=paintedWeather){
-                const auto area=box(149,5+weatherRow*rowHeight+45,162,23);
+                const auto area=box(149,rowCenter(weatherRow)+1,162,23);
                 InvalidateRect(window,&area,FALSE);
             }
             return;
@@ -255,18 +289,21 @@ struct Library::Panel {
             const auto r=box(left,top,width,height);
             MoveWindow(child(id),r.left,r.top,r.right-r.left,r.bottom-r.top,FALSE);
         };
-        for(int i=0;i<itemCount;++i)
-            move(ToggleGroup+i,495,5+i*rowHeight+28,46,32);
-        constexpr int weatherY=5+weatherRow*rowHeight+28;
+        for(int i=0;i<itemCount;++i){
+            if(i!=weatherRow)move(ChangePage+i,370,rowCenter(i)-16,114,32);
+            move(ToggleStack+i,495,rowCenter(i)-16,46,32);
+        }
+        move(ClockPrev,257,rowCenter(clockRow)-16,112,32);
+        constexpr int weatherY=rowCenter(weatherRow)-16;
         move(PagePrev,314,weatherY,32,32);move(PageNext,350,weatherY,32,32);
         move(PageCity,390,weatherY,94,32);
-        move(Name,16,16,384,20);
-        move(Save,431,8,129,36);
+        move(Name,16,12,398,20);
+        move(Save,442,4,118,36);
         for(int i=0;i<rows;++i){
-            move(LayoutRow+2*i,392,72+i*profileHeight,68,30);
-            move(LayoutRow+2*i+1,469,72+i*profileHeight,76,30);
+            move(LayoutRow+2*i,392,82+i*profileHeight,68,30);
+            move(LayoutRow+2*i+1,469,82+i*profileHeight,76,30);
         }
-        move(Back,0,415,76,30);move(Forward,484,415,76,30);
+        move(Back,0,420,76,30);move(Forward,484,420,76,30);
         ready=true;
         sync();
     }
@@ -278,28 +315,51 @@ struct Library::Panel {
         if(material!=app.glass.glassPercent()){samples={};material=app.glass.glassPercent();}
         offset=std::min(offset,std::max(0,count()-1)/rows*rows);
         if(confirm>=count())confirm=-1;
+        if(profiles){
+            matchingProfile=-1;
+            auto current=app.state.capture(L"");
+            for(int i=0;i<count();++i){
+                const auto& saved=app.state.profiles[i];
+                current.name=saved.name;
+                if(current==saved){
+                    matchingProfile=i;
+                    if(selectedName==saved.name)break;
+                }
+            }
+        }
         for(auto w=GetWindow(window,GW_CHILD);w;w=GetWindow(w,GW_HWNDNEXT)){
             const int id=GetDlgCtrlID(w);
-            bool show=profiles==(id<ToggleGroup);
+            auto caption=[w](const std::wstring& value){
+                wchar_t before[96]{};
+                GetWindowTextW(w,before,96);
+                if(value!=before)SetWindowTextW(w,value.c_str());
+            };
+            bool show=profiles==(id<ToggleStack);
             if(isToggle(id)){
-                const int index=int(catalog[id-ToggleGroup].first);
-                SendMessageW(w,BM_SETCHECK,app.shown(index)?BST_CHECKED:BST_UNCHECKED,0);
-            }else if(id==PagePrev||id==PageNext||id==PageCity){
-                if(id==PageCity){
-                    const auto& city=app.state.cityAt(app.activeCard(weatherIndex));
-                    SetWindowTextW(w,city.empty()?L"选择城市…":L"更换城市…");
-                }
-                EnableWindow(w,app.shown(weatherIndex));
+                const int row=id-ToggleStack;
+                caption(stackLabel(row));
+                SendMessageW(w,BM_SETCHECK,rowStack(row).enabled?BST_CHECKED:BST_UNCHECKED,0);
+            }else if(isChangePage(id)||id==ClockPrev){
+                const int row=id==ClockPrev?clockRow:id-ChangePage;
+                show=!profiles&&((row==clockRow&&hasTimer())||
+                     (id!=ClockPrev&&!app.state.stacked(int(catalog[row].first))));
+                if(show)caption(changeLabel(row,id==ClockPrev?-1:1));
+                else if(!profiles&&GetFocus()==w)SetFocus(child(ToggleStack+row));
+            }else if(id==PagePrev||id==PageNext){
+                caption(arrowLabel(id==PagePrev?-1:1));
+            }else if(id==PageCity){
+                const auto& city=app.state.cityAt(app.activeCard(weatherIndex));
+                caption(city.empty()?L"选择城市…":L"更换城市…");
+                EnableWindow(w,!app.state.desktopHidden&&app.shown(weatherIndex));
             }
             if(isRow(id)){
                 const int index=offset+(id-LayoutRow)/2;
                 show=profiles&&index<count();
                 if(show){
                     const bool remove=(id-LayoutRow)%2!=0;
-                    const auto title=(remove?(index==confirm?L"确认删除 ":L"删除 "):L"应用 ")+app.state.profiles[index].name;
-                    wchar_t before[64]{};
-                    GetWindowTextW(w,before,64);
-                    if(title!=before)SetWindowTextW(w,title.c_str());
+                    const auto title=(remove?(index==confirm?L"确认删除 ":L"删除 "):
+                        index==matchingProfile?L"当前布局 ":L"应用 ")+app.state.profiles[index].name;
+                    caption(title);
                 }
             }
             if(id==Back||id==Forward){
@@ -318,6 +378,36 @@ struct Library::Panel {
         auto footer=box(0,455,panelWidth,35);
         InvalidateRect(window,&footer,FALSE);
     }
+    void nameChanged(){
+        wchar_t input[maxProfileName+1]{};
+        GetWindowTextW(child(Name),input,maxProfileName+1);
+        draft=input;
+        nameError.clear();
+        const auto area=box(0,0,panelWidth,67);
+        InvalidateRect(window,&area,FALSE);
+    }
+    bool saveDraft(){
+        const HWND fieldWindow=child(Name);
+        const auto blank=[](wchar_t ch){return ch==0x3000||std::iswspace(ch);};
+        std::wstring name=draft;
+        name.erase(name.begin(),std::find_if_not(name.begin(),name.end(),blank));
+        while(!name.empty()&&blank(name.back()))name.pop_back();
+        flash({});
+        if(!name.empty()&&app.saveProfile(name)){
+            selectedName=name;
+            SetWindowTextW(fieldWindow,L"");
+            offset=(count()-1)/rows*rows;
+            sync();
+            return true;
+        }
+        nameError=name.empty()?L"请先输入布局名称":notice.empty()?L"无法保存布局，请重试":notice;
+        flash({});
+        SetFocus(fieldWindow);
+        SendMessageW(fieldWindow,EM_SETSEL,0,-1);
+        const auto area=box(0,0,panelWidth,67);
+        InvalidateRect(window,&area,FALSE);
+        return false;
+    }
 
 #include "LibraryArt.inl"
 
@@ -328,25 +418,28 @@ struct Library::Panel {
         if(!profiles){
             drawCatalog(dc);
         }else{
-            capsule(dc,box(0,8,416,36),dip(12),c.card,GetFocus()==child(Name)?c.accent:c.border);
+            capsule(dc,box(0,4,430,36),dip(12),c.card,
+                    !nameError.empty()?c.red:GetFocus()==child(Name)?c.accent:c.border);
+            if(!nameError.empty())text(dc,box(5,41,548,23),captionFont,c.red,nameError);
+            else if(!draft.empty())text(dc,box(5,41,548,23),captionFont,c.secondary,
+                                       L"按回车或点「完成」保存，按 Esc 取消命名。");
             if(count()){
                 const int n=std::min(rows,count()-offset);
-                capsule(dc,box(0,58,panelWidth,profileHeight*n+2),dip(14),c.card,c.border);
+                const auto screens=profileScreens();
+                capsule(dc,box(0,68,panelWidth,profileHeight*n+2),dip(14),c.card,c.border);
                 for(int i=0;i<n;++i){
                     const auto& saved=app.state.profiles[offset+i];
-                    int top=59+profileHeight*i;
-                    if(i)solid(dc,{dip(18),dip(top),dip(539),dip(top)+1},c.border);
-                    text(dc,box(18,top+7,356,23),bold,c.ink,saved.name);
-                    int visible=0;
-                    for(auto& item:saved.slots)visible+=item.visible;
-                    for(auto& item:saved.extras)visible+=item.slot.visible;
+                    int top=69+profileHeight*i;
+                    if(i)solid(dc,{dip(95),dip(top),dip(539),dip(top)+1},c.border);
+                    int visible=profilePreview(dc,box(15,top+9,68,39),saved,screens,offset+i==matchingProfile);
+                    text(dc,box(95,top+7,290,21),bold,c.ink,saved.name);
                     auto detail=std::to_wstring(visible)+L" 个小组件  ·  "+std::to_wstring(saved.zoom)+L"%";
                     if(saved.locked)detail+=L"  ·  已锁定位置";
-                    text(dc,box(18,top+29,356,20),captionFont,c.secondary,detail);
+                    text(dc,box(95,top+29,290,20),captionFont,c.secondary,detail);
                 }
                 if(count()>rows){
                     auto number=std::to_wstring(1+offset/rows)+L" / "+std::to_wstring((count()+rows-1)/rows);
-                    text(dc,box(212,415,136,30),captionFont,c.secondary,number,DT_CENTER);
+                    text(dc,box(212,420,136,30),captionFont,c.secondary,number,DT_CENTER);
                 }
             }else{
                 auto tile=[&](int x,int y,int w,int h){
@@ -358,7 +451,7 @@ struct Library::Panel {
             }
         }
         const auto tip=profiles?L"切换布局会保留待办和特殊日期。":
-            L"在桌面上滚动翻页后，自动切换会暂停 5 分钟。";
+            L"滚动翻页后暂停自动切换 5 分钟。点按减号只移除当前页，可在这里恢复。";
         text(dc,box(3,459,554,25),captionFont,notice.empty()?c.secondary:c.accent,
              notice.empty()?tip:notice);
     }
@@ -372,21 +465,22 @@ struct Library::Panel {
         const bool focus=GetFocus()==control;
         const bool row=isRow(id);
         const bool primary=id==Save;
-        auto base=row||id>=ToggleGroup?c.card:c.canvas;
+        auto base=row||id>=ToggleStack?c.card:c.canvas;
         solid(dc,r,base);
-        if(id>=ToggleGroup){
+        if(id>=ToggleStack){
             drawCatalogControl(dc,r,id,active,hot,down,base);
         }else{
             std::wstring label;
             COLORREF ink=c.ink,fill=CLR_INVALID;
             if(primary){
-                label=L"保存当前布局";
+                label=L"保存布局";
                 ink=c.onAccent;fill=hot?blend(c.accent,c.ink,.09f):c.accent;
             }else if(row){
                 const bool remove=(id-LayoutRow)%2!=0,ask=remove&&offset+(id-LayoutRow)/2==confirm;
-                label=remove?(ask?L"确认删除":L"删除"):L"应用";
+                const bool selected=!remove&&offset+(id-LayoutRow)/2==matchingProfile;
+                label=remove?(ask?L"确认删除":L"删除"):selected?L"使用中":L"应用";
                 ink=remove?c.red:c.accent;
-                fill=hot||ask?blend(c.card,ink,.11f):CLR_INVALID;
+                fill=hot||ask||selected?blend(c.card,ink,.11f):CLR_INVALID;
             }else{
                 label=id==Back?L"上一页":L"下一页";
                 ink=active?c.accent:c.secondary;
@@ -407,33 +501,31 @@ struct Library::Panel {
         if(pending>=0)sync();
         flash({});
         if(!profiles){
-            if(isToggle(id))app.toggleGroup(int(catalog[id-ToggleGroup].first));
-            else if(app.shown(weatherIndex)){
-                if(id==PagePrev||id==PageNext)app.cycleStack(weatherIndex,id==PagePrev?-1:1);
-                else if(id==PageCity)
-                    app.cards[app.activeCard(weatherIndex)].command(ChooseCity,-1,GetAncestor(window,GA_ROOT));
-            }
+            if(isToggle(id))app.toggleStack(int(catalog[id-ToggleStack].first));
+            else if(isChangePage(id)||id==ClockPrev){
+                const int row=id==ClockPrev?clockRow:id-ChangePage;
+                const int index=int(catalog[row].first);
+                if((row==clockRow&&hasTimer())||(id!=ClockPrev&&!app.state.stacked(index)))
+                    app.cycleStack(index,id==ClockPrev?-1:1,true);
+            }else if(id==PagePrev||id==PageNext)app.cycleStack(weatherIndex,id==PagePrev?-1:1,true);
+            else if(id==PageCity&&app.shown(weatherIndex))
+                app.settingsCommand(ChooseCity,GetAncestor(window,GA_ROOT));
             return;
         }
         if(id==Save){
-            wchar_t input[maxProfileName+1]{};
-            GetWindowTextW(child(Name),input,maxProfileName+1);
-            std::wstring name(input);
-            while(!name.empty()&&std::iswspace(name.back()))name.pop_back();
-            while(!name.empty()&&std::iswspace(name.front()))name.erase(0,1);
-            if(name.empty()){SetFocus(child(Name));flash(L"请先输入布局名称");return;}
-            if(app.saveProfile(name)&&window){
-                SetWindowTextW(child(Name),L"");
-                for(int i=0;i<count();++i)if(app.state.profiles[i].name==name)offset=(i/rows)*rows;
-                sync();
-            }
+            saveDraft();
         }else if(id==Back||id==Forward){
             offset=std::clamp(offset+(id==Back?-rows:rows),0,std::max(0,count()-1)/rows*rows);
             sync();
         }else if(isRow(id)){
             int index=offset+(id-LayoutRow)/2;
             if(index>=count())return;
-            if(!((id-LayoutRow)%2))app.applyProfile(index);
+            if(!((id-LayoutRow)%2)){
+                if(index!=matchingProfile){
+                    selectedName=app.state.profiles[index].name;
+                    app.applyProfile(index);
+                }
+            }
             else if(pending==index){app.deleteProfile(index);sync();}
             else{confirm=index;flash(L"再点一次确认删除这套布局");sync();}
         }
@@ -443,6 +535,10 @@ struct Library::Panel {
             if(auto it=std::find_if(app.cards.begin(),app.cards.end(),[](const Card& card){return card.held;});
                     it!=app.cards.end())it->closeGesture(false);
             else if(confirm>=0){confirm=-1;flash({});sync();}
+            else if(profiles&&(!draft.empty()||!nameError.empty())){
+                SetWindowTextW(child(Name),L"");
+                SetFocus(child(Name));
+            }
             else app.endEditing();
             return true;
         }
@@ -499,7 +595,7 @@ struct Library::Panel {
                         RECT r{};GetClientRect(w,&r);
                         solid(dc,r,self.c.card);
                         SetBkMode(dc,TRANSPARENT);
-                        text(dc,r,self.body,self.c.secondary,L"输入布局名称");
+                        text(dc,r,self.body,self.c.secondary,L"为当前桌面命名");
                         if(msg==WM_PAINT)ReleaseDC(w,dc);
                     }
                 }
@@ -542,7 +638,8 @@ struct Library::Panel {
             break;
         case WM_KEYDOWN:if(key(window,wp))return 0;break;
         case WM_COMMAND:
-            if(HIWORD(wp)==BN_CLICKED)command(LOWORD(wp));
+            if(ready&&LOWORD(wp)==Name&&HIWORD(wp)==EN_CHANGE)nameChanged();
+            else if(HIWORD(wp)==BN_CLICKED)command(LOWORD(wp));
             return 0;
         case WM_CTLCOLOREDIT:
             SetBkColor(HDC(wp),c.card);SetTextColor(HDC(wp),c.ink);
@@ -625,5 +722,9 @@ void Library::close(){
     }
 }
 void Library::refresh(){if(hwnd)panel->sync();}
+bool Library::finishProfile(){
+    if(!hwnd||!panel||!panel->profiles||profileDraft.empty())return true;
+    return panel->saveDraft();
+}
 void Library::message(const std::wstring& value){if(hwnd)panel->flash(value);}
 } // namespace widgets
