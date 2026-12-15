@@ -19,6 +19,7 @@ namespace forecast {
 }
 
 struct WeatherController {
+    int index=int(Kind::Weather);
     bool deferRefresh=false; // Launch option only. Never changes the saved city.
     void start(App& app);
     bool idle()const {return !search.valid() && !fetch.valid();}

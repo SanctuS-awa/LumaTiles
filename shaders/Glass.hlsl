@@ -10,6 +10,12 @@ cbuffer Frame : register(b0) {
     float2 texels; float adaptive, diagnostic;
     float opaqueScene, fallback, lift, hasContact;
     float continuousCorner, highContrast, spare1, spare2;
+    float2 dragVelocity, joinAxis;
+    float joinCentre, joinHalf, joinReach, joinAmount;
+    float rainTime, rainAmount, rainSeed, rainPad;
+    float weatherKind, weatherStrength, weatherDay, weatherPad;
+    float4 wipes[12];
+    float4 wipeWeights[3];
 };
 Texture2D<float4> source : register(t0);
 Texture2D<float4> reading : register(t1);
@@ -33,6 +39,63 @@ float depthAt(float2 p) {
     return radius-length(max(d,0))-min(0.,max(d.x,d.y));
 }
 float2 screenUV(float2 p) {return uvOrigin+p*uvScale;}
+bool deforming(){return any(dragVelocity!=0.) || joinAmount>0.;}
+
+// The paired edge is restrained so both windows meet at the same seam.
+// xy = displacement, z = shared weight, w = weighted bridge potential.
+float4 pullLip(float2 q,float2 extent,float2 offset){
+    float inset=dot(extent*.5,abs(joinAxis))-dot(q,joinAxis);
+    float tangent=(dot(q,abs(joinAxis.yx))-joinCentre)/max(.001,joinHalf);
+    float profile=saturate(1.-tangent*tangent);
+    profile*=profile;
+    float pull=joinAmount*(1.-smoothstep(0.,.44,inset));
+    // A broad shoulder feeding a narrower waist rounds the two inflections.
+    float waist=1.-smoothstep(.22,.57,abs(tangent));
+    float reach=joinReach*lerp(profile,waist,.67);
+    offset=lerp(offset,joinAxis*reach,pull);
+
+    // Only remove the free boundary when the two lips actually touch.
+    // Their common potential has a vanishing axial derivative at the seam,
+    // while its transverse derivative still bends the transmitted ray.
+    // Each HWND supplies 0.018 of a short side past the midpoint. A signed
+    // negative reach is the brief dent after separation, with a free rim.
+    float overlap=joinReach>=0.?joinAmount*joinReach-(joinReach-.018):0.;
+    float sharedWeight=smoothstep(0.,.016,overlap)*(1.-smoothstep(.015,.125,inset));
+    sharedWeight*=saturate(joinAmount*4.)*(1.-smoothstep(.16,.39,abs(tangent)));
+    float potential=.052*profile*saturate(joinHalf/.32);
+    return float4(offset,sharedWeight,sharedWeight*potential);
+}
+
+// The mesh is parameterised in undeformed membrane coordinates. Keep the
+// leading edge under the pointer and let the trailing edge lag behind.
+float4 deformation(float2 q,float2 extent){
+    float speed=length(dragVelocity);
+    float2 dir=dragVelocity/max(speed,1.e-6);
+    float lag=saturate(.5-dot(q/extent,dir));
+    float2 across=q-dir*dot(q,dir);
+    float bow=1.-.18*saturate(4.*dot(across/extent,across/extent));
+    float2 offset=-dragVelocity*lag*lag*bow-(.25+.18*lag)*speed*across;
+    float4 result=float4(offset,0.,0.);
+    [branch] if(joinAmount>0.)result=pullLip(q,extent,offset);
+    return result;
+}
+
+float reshape(inout GlassSurface s){
+    float2 q=s.q;
+    float4 d=deformation(q,s.extent);
+    // Transform the Poisson gradient by J^-T. Samples use the same short-side
+    // coordinates as the solver, with no screen derivatives in the ray model.
+    const float2 h=float2(1./1024.,0.);
+    float4 dx=(deformation(q+h.xy,s.extent)-deformation(q-h.xy,s.extent))*512.;
+    float4 dy=(deformation(q+h.yx,s.extent)-deformation(q-h.yx,s.extent))*512.;
+    float2 u=float2(1.+dx.x,dx.y),v=float2(dy.x,1.+dy.y);
+    float2 grad=(1.-d.z)*s.field.yz-s.field.x*float2(dx.z,dy.z)+float2(dx.w,dy.w);
+    float det=max(.2,u.x*v.y-v.x*u.y);
+    s.field.x=(1.-d.z)*s.field.x+d.w;
+    s.field.yz=float2(v.y*grad.x-u.y*grad.y,u.x*grad.y-v.x*grad.x)/det;
+    s.q+=d.xy;
+    return d.z;
+}
 float4 QuadVS(uint i:SV_VertexID):SV_POSITION {
     return float4(float2((i<<1)&2,i&2)*float2(2,-2)+float2(-1,1),0,1);
 }
@@ -45,6 +108,10 @@ groupshared float counts[256];
 void MeterCS(uint3 tid:SV_GroupThreadID,uint i:SV_GroupIndex) {
     float2 p=((tid.xy+.5)/16.-.5)*aperture;
     float k=depthAt(p)>0?1.:0.;
+    [branch] if(deforming()){
+        float span=min(aperture.x,aperture.y);
+        p+=span*deformation(p/span,aperture/span).xy;
+    }
     float2 uv=screenUV(centre+p);
     float lod=max(0.,log2(min(aperture.x,aperture.y)*max(uvScale.x*texels.x,uvScale.y*texels.y)/16.));
     float3 a=linearize(source.SampleLevel(filtered,uv,lod).rgb);
@@ -68,11 +135,19 @@ float4 BackdropPS(float4 position:SV_POSITION):SV_TARGET {
     float2 p=position.xy-centre;
     float4 mean=reading.Load(int3(0,0,0));
     float detail=adaptive*mean.a/(mean.a+.18);
-    float d=max(0.,-depthAt(p+key*span*(.042+.018*pressure)));
+    float2 shadow=p+key*span*(.042+.018*pressure);
+    float openEdge=1.;
+    [branch] if(deforming()){
+        float4 d=deformation(shadow/span,aperture/span);
+        shadow-=span*d.xy;
+        openEdge-=d.z;
+    }
+    float d=max(0.,-depthAt(shadow));
     float penumbra=span*(.12+.6*sag+.06*pressure+.06*lift);
     float t=saturate(d/penumbra);
     float blocked=(acos(t)-t*sqrt(max(0.,1.-t*t)))/3.141593;
     float alpha=blocked*(.205+detail*.14)+.04*exp(-d/(.05*span));
+    alpha*=openEdge;
     if(opaqueScene>.5) return float4(source.SampleLevel(filtered,screenUV(position.xy),0).rgb*(1.-alpha),1.);
     // Keep the physical shadow intact except for its last samples where a
     // tight, transparent host window would otherwise clip the penumbra.
@@ -88,15 +163,20 @@ struct Out {
     float3 normal : NORMAL;
     float4 data : TEXCOORD0; // back, path, direct offset
     float4 primary : TEXCOORD1;
-    float4 secondary : TEXCOORD2;
+    float2 secondary : TEXCOORD2;
     float4 rb : TEXCOORD3;
+    float2 rest : TEXCOORD4;
 };
 Out SurfaceVS(float2 q:POSITION,float3 field:TEXCOORD0){
     GlassSurface s;
     s.span=min(aperture.x,aperture.y); s.extent=aperture/s.span;
     s.centre=centre; s.q=q; s.field=field; s.rotation=float2(1,0);
+    float joined=0.;
+    [branch] if(deforming())joined=reshape(s);
     GlassLoad load;
-    load.contact=contact; load.contactWeight=pressure*hasContact; load.pressure=pressure;
+    // At the common lip both sides support the load. Fade the unilateral
+    // force there so the neighbouring windows trace the same wallpaper rays.
+    load.contact=contact; load.pressure=pressure*(1.-joined); load.contactWeight=load.pressure*hasContact;
     load.ior=ior; load.sag=sag; load.thickness=thickness; load.strength=strength;
     GlassMapping mapping;
     mapping.rowX=float3(uvScale.x,0,uvOrigin.x);
@@ -104,10 +184,11 @@ Out SurfaceVS(float2 q:POSITION,float3 field:TEXCOORD0){
     mapping.size=float2(1,1);
     GlassRays path=GlassTrace(s,load,mapping);
     Out o;
-    o.pos=float4((centre+q*s.span)/viewport*float2(2,-2)+float2(-1,1),0,1);
+    o.pos=float4((centre+s.q*s.span)/viewport*float2(2,-2)+float2(-1,1),0,1);
+    o.rest=q*s.span;
     o.normal=path.normal;
     o.primary=float4(path.directUV,path.returnUV);
-    o.secondary=float4(path.mirrorUV,path.touch);
+    o.secondary=path.mirrorUV;
     o.data=float4(path.backReflectance,path.pathLength,path.offset);
     o.rb=path.directUV.xyxy;
     [branch] if(dispersion>0 && strength>0){
@@ -152,8 +233,24 @@ float3 scatter(float2 uv,float2 dx,float2 dy,float2 film){
     }
     return major<=1. ? center:lerp(area,strips,weight);
 }
+float fogClearance(float2 pixel){
+    float2 q=(pixel-centre)*168./aperture.y;
+    float clear=0.;
+    [loop] for(uint i=0u;i<(uint)weatherPad;++i){
+        float4 path=wipes[i];
+        float2 v=path.zw-path.xy;
+        float2 d=q-path.xy;
+        d-=v*saturate(dot(v,d)/max(.0001,dot(v,v)));
+        float fade=wipeWeights[i>>2u][i&3u];
+        float width=8.+14.*fade;
+        clear=max(clear,fade*(1.-smoothstep(.18,1.,dot(d,d)/(width*width))));
+    }
+    return clear;
+}
+#include "Atmosphere.hlsli"
+
 float4 GlassPS(Out v):SV_TARGET {
-    float2 p=v.pos.xy-centre;
+    float2 p=deforming()?v.rest:v.pos.xy-centre;
     float2 uv=v.primary.xy;
     float2 dx=ddx(uv*texels), dy=ddy(uv*texels);
     float3 n=normalize(v.normal);
@@ -180,10 +277,8 @@ float4 GlassPS(Out v):SV_TARGET {
     float span=min(aperture.x,aperture.y);
     if(fallback>.5){
         // No texture available. Use a quiet, legible solid safety material.
-        float response=rsqrt(1.+dot(v.secondary.zw,v.secondary.zw));
-        float touchLight=hasContact*response*response*response*(.052*hover+.16*pressure);
         float specular=pow(saturate(dot(n.xy,key)),4.)*.21;
-        return float4((float3(.18,.20,.23)+.055*dot(n.xy,key)+touchLight+specular)*alpha,alpha);
+        return float4((float3(.18,.20,.23)+.055*dot(n.xy,key)+specular)*alpha,alpha);
     }
     float2 film=roughness*v.data.y*span*n.z*texels*uvScale;
     float3 through=scatter(uv,dx,dy,film);
@@ -213,11 +308,10 @@ float4 GlassPS(Out v):SV_TARGET {
     float focus=1.+.65*saturate(curvature*span*.15);
     float3 sky=lerp(ambient,(.13+.28*bright).xxx,.72);
     float3 room=lerp(sky,ground,saturate(-r.z));
-    float lamp=rsqrt(1.+dot(v.secondary.zw,v.secondary.zw));
-    float glint=hasContact*lamp*lamp*lamp*(.34*hover+pressure*1.55);
     float strip=pow(saturate(1.-abs(r.z-.24)),6.)*(.34+1.9*max(0.,facing));
-    float3 frontLight=room+keyPower*focus+side*focus*max(-r.z,0.)+strip*focus+glint;
+    float3 frontLight=room+keyPower*focus+side*focus*max(-r.z,0.)+strip*focus;
     float3 rearLight=(sky+side*focus)*exp(-2.*absorb);
     float3 color=body*direct+returned*(total-direct)+reflection*(front*frontLight+rear*rearLight);
+    color=atmosphereGlass(color,v.pos.xy);
     return float4(encode(color)*alpha,alpha);
 }

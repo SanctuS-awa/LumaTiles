@@ -16,7 +16,7 @@ public:
         HMONITOR monitor{};
         HWND source{};
         unsigned generation{};
-        std::array<RECT,1+widgets::cardCount> areas{};
+        std::array<RECT,1+widgets::maxCards> areas{};
     };
     struct Result {
         Request request{};

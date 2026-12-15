@@ -18,14 +18,26 @@ class SettingsWindow {
         Pins=1100, Up, Down, Unpin, Analog=1110, Digital, ThisMonth, Done, Minimize,
         Navigation=1200, ClockPreview=1210, DockPreview, HideDock=1220,
         Theme=1230, Accent=1240, Back=1250, Forward, Search, Zoom, ClearSearch,
-        WidgetTab=1300, WidthChoice=1310,
+        WidgetTab=1300, FinishEditing=1305, WidthChoice=1310,
         DateGrid=1320, DatePrevious, DateNext, DateToday, DateTitle, DateSave,
         DateCancel, DateList, DateRemove, DateEdit
     };
     enum Page { Look, Dock, Apps, Widgets, All };
     enum class Style { Button, Primary, Link, Segment, Switch, Danger, Nav, Caption, Preview, Swatch, Scheme, Slider, History, Tint, Calendar };
-    enum WidgetPane { General, Sizes, Dates };
+    enum WidgetPane { General, Catalog, Profiles, Sizes, Dates };
     WidgetPane widgetPane=General;
+    static bool isWidgetTab(int id){return id>=WidgetTab&&id<FinishEditing;}
+    bool libraryPane()const{return widgetPane==Catalog||widgetPane==Profiles;}
+    struct WidgetRow { int index,mid; PCWSTR title,icon; COLORREF hue; };
+    static constexpr WidgetRow widgetRows[]={
+        {0,122,L"时钟",L"\uE823",RGB(69,75,89)},
+        {1,179,L"日历与提醒事项",L"\uE787",RGB(241,73,77)},
+        {3,236,L"天气",L"\uE706",RGB(26,151,237)},
+        {5,274,L"系统状态与电池",L"\uE7F4",RGB(25,166,113)},
+        {4,312,L"网易云音乐",L"\uE8D6",RGB(232,51,88)}
+    };
+    bool groupWide(int index)const;
+    int weatherPage()const;
     HWND dateTitle{},dateList{};
     SYSTEMTIME selectedDay{};
     int editingDate=-1;
@@ -153,6 +165,8 @@ public:
     explicit SettingsWindow(App& owner);
     ~SettingsWindow();
     bool show();
+    void focusLibrary();
+    void leaveLibrary();
     void focusMaterial();
     void close();
     void sync();

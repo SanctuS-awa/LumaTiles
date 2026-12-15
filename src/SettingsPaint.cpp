@@ -407,7 +407,7 @@ void SettingsWindow::draw(HDC dc){
         const HICON mark=logo.image?logo.image.get():LoadIconW(app.instance,MAKEINTRESOURCEW(101));
         DrawIconEx(out,px(28),px(106),mark,px(41),px(41),0,nullptr,DI_NORMAL);
         text(79,103,129,24,L"LumaTiles",brand,c.ink);
-        text(79,126,131,20,L"版本 0.1.0",captionFont,c.muted);
+        text(79,126,131,20,L"版本 0.1.3",captionFont,c.muted);
     }else{
         text(30,107,168,30,matches?L"搜索结果":L"没有匹配的设置",heading,c.ink);
         if(!matches)text(30,137,170,24,L"试试“壁纸”或“隐藏”",captionFont,c.muted);
@@ -458,33 +458,39 @@ void SettingsWindow::draw(HDC dc){
         roundBox(out,rect(contentX,113,contentW,412),px(groupRadius),c.card,dropping?accent:c.line);
         int n=int(SendMessageW(list,LB_GETSELCOUNT,0,0));
         if(app.count())text(251,531,300,32,n?L"已选择 "+std::to_wstring(n)+L" 个应用":L"按住 Ctrl 或 Shift 可多选",captionFont,c.muted);
+    }else if(libraryPane()){
+        const auto hint=widgetPane==Catalog?L"滚动滚轮切换页面。拖动桌面上的小组件，可移动整组。":
+            L"保存当前桌面，随时切换小组件的摆放方式。";
+        text(250,60,480,28,hint,captionFont,c.muted);
     }else if(widgetPane!=General){
         drawWidgetPane(out);
     }else{
-        text(250,72,300,30,app.desk.awake?L"在桌面上显示":L"小组件未能启动",heading,c.ink);
-        group(105,220);
-        constexpr PCWSTR icons[]={L"\uE823",L"\uE787",L"\uE9D5",L"\uE706",L"\uE8D6"};
-        constexpr COLORREF hues[]={RGB(69,75,89),RGB(241,73,77),RGB(239,145,34),RGB(26,151,237),RGB(232,51,88)};
-        for(int i=0;i<widgets::cardCount;++i){
-            if(i)divider(105+i*44,52);
-            badge(out,rect(264,115+i*44,24,24),hues[i],icons[i],glyph,contrast);
-            text(300,112+i*44,84,30,widgets::labels[i],body,c.ink);
+        text(250,68,255,30,app.desk.awake?L"在桌面上显示":L"小组件未能启动",heading,c.ink);
+        group(103,228);
+        for(const auto& item:widgetRows){
+            const int y=item.mid-(item.index==1?19:0);
+            if(item.index)divider(y-19,52);
+            badge(out,rect(264,y-12,24,24),item.hue,item.icon,glyph,contrast);
+            text(300,y-15,item.index==1||item.index==5?165:84,30,item.title,body,c.ink);
         }
         constexpr int detailX=385;
-        text(379,200,44,30,L"勾选色",captionFont,c.muted);
-        text(detailX,288,103,30,app.desk.music.summary(app.desk),captionFont,c.muted);
-        text(498,288,60,30,L"在线歌词",captionFont,c.muted);
-        const auto& weather=app.desk.cards[3].view.weather;
-        std::wstring status=s.city;
-        if(!s.slots[3].visible)status+=L" · 已暂停";
+        text(300,183,190,30,L"提醒事项勾选色",captionFont,c.muted);
+        text(476,259,252,30,L"低电量或接通电源时显示电池",captionFont,c.muted);
+        text(detailX,297,103,30,app.desk.music.summary(app.desk),captionFont,c.muted);
+        text(498,297,60,30,L"在线歌词",captionFont,c.muted);
+        const int weatherIndex=weatherPage();
+        const auto& weatherCard=app.desk.cards[weatherIndex];
+        const auto& weather=weatherCard.view.weather;
+        std::wstring status=weatherCard.city();
+        if(!s.slot(weatherIndex).visible)status+=L" · 已暂停";
         else if(weather.loading)status+=L" · 查询中";
         else if(weather.valid)status+=L" · "+std::to_wstring(weather.temp)+L" °C";
-        if(!s.city.empty())text(detailX,244,104,30,status,captionFont,c.muted);
-        if(!weather.error.empty() && s.slots[3].visible)
-            text(251,326,536,26,weather.error,captionFont,c.danger);
-        else if(!s.city.empty() && app.desk.weather.deferRefresh && !weather.valid)
-            text(251,326,536,26,L"天气将在手动刷新后更新",captionFont,c.muted);
-        else text(251,326,550,26,L"开启在线歌词后，仅在本地缺少歌词时向网易云查询。",captionFont,c.muted);
+        if(!weatherCard.city().empty())text(detailX,221,104,30,status,captionFont,c.muted);
+        if(!weather.error.empty() && s.slot(weatherIndex).visible)
+            text(251,332,536,26,weather.error,captionFont,c.danger);
+        else if(!weatherCard.city().empty() && weatherCard.weather.deferRefresh && !weather.valid)
+            text(251,332,536,26,L"天气将在手动刷新后更新",captionFont,c.muted);
+        else text(251,332,550,26,L"开启在线歌词后，仅在本地缺少歌词时向网易云查询。",captionFont,c.muted);
         text(250,355,200,30,L"样式与布局",heading,c.ink);
         group(395,141);
         scaleRow(418,widgets::Size,L"整体缩放");divider(442);
@@ -681,7 +687,7 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
             roundBox(out,thumb,d/2,contrast?c.onAccent:enabled?RGB(255,255,255):c.off);
         }
     }else if(kind==Style::Segment){
-        fill(out,r,id>=WidgetTab&&id<WidgetTab+3?c.canvas:c.card);
+        fill(out,r,isWidgetTab(id)?c.canvas:c.card);
         auto track=r;
         for(const auto& b:controls)if(b.style==kind&&b.page==pos->page&&b.y==pos->y){
             track.left=std::min(track.left,LONG(px(b.x)-px(pos->x)));
@@ -709,10 +715,11 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
             roundBox(out,shape,px(2),on&&contrast?c.accent:on?c.card:c.field);
             auto name=r;name.left+=px(28);
             label(out,name,body,ink,title,DT_CENTER);
-        }else label(out,r,body,ink,title,DT_CENTER);
+        }else label(out,r,isWidgetTab(id)?captionFont:body,ink,title,DT_CENTER);
     }else{
         const bool outside=id==AddShell||id==AddFile||id==Up||id==Down||id==Unpin||id==widgets::Show||
-            id==widgets::ToggleAll||id==widgets::Reset||id==widgets::WeatherInfo||id==Reveal;
+            id==widgets::ToggleAll||id==widgets::Reset||id==widgets::WeatherInfo||id==Reveal||
+            id==FinishEditing||id==widgets::EditDesktop;
         const auto ground=outside?c.canvas:c.card;
         fill(out,r,ground);
         auto ink=kind==Style::Danger?c.danger:c.ink;

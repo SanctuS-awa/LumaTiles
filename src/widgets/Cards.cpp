@@ -22,7 +22,8 @@ void Card::locate(HMONITOR m){
     UINT x=96,y=96;
     GetDpiForMonitor(m,MDT_EFFECTIVE_DPI,&x,&y);
     layout=measure(info.rcWork,x,app->state,view.kind);
-    view.wideCard=app->state.isWide(view.kind);
+    view.wideCard=wideFlag();
+    layout.w=px(layout.scale*(view.wideCard?wide:side));
     shape={float(view.wideCard?wide:side),float(side),27,true};
     pose.scale=layout.scale;
     pose.x=layout.width()*.5f;pose.y=layout.height()*.5f;
@@ -35,12 +36,12 @@ void Card::moveTo(POINT p){
     dirty=true;
 }
 void Card::place(bool resizing){
-    auto& slots=app->state.slots;
-    auto& slot=slots[id];
+    auto& slot=app->state.slot(index);
     const auto previous=layout.rect(pos);
     const auto previousMonitor=monitor;
     locate(resolve(slot.monitor));
-    POINT p=layout.position(id,slot);
+    POINT p=!app->preview&&!slot.placed&&!app->state.stacks.empty()?
+        layout.fixedPosition(index,app->state):layout.position(id,slot);
     const bool anchor=resizing&&slot.placed&&monitor==previousMonitor&&
                       (slot.monitor.empty()||slot.monitor==info.szDevice);
     if(anchor){
@@ -49,10 +50,10 @@ void Card::place(bool resizing){
         p=layout.limit({slot.x>.5?previous.right-layout.w:previous.left,previous.top});
     }
     if(!slot.placed||anchor){
-        std::array<RECT,cardCount> occupied{};
+        std::array<RECT,maxCards> occupied{};
         for(const auto& c:app->cards){
-            if(c.id==id||c.monitor!=monitor||!slots[c.id].visible)continue;
-            if(slots[c.id].placed||(!slot.placed&&c.id<id))occupied[c.id]=c.layout.rect(c.pos);
+            if(c.index==index||c.monitor!=monitor||!app->state.slot(c.index).visible)continue;
+            if(app->state.slot(c.index).placed||(!slot.placed&&c.index<index))occupied[c.index]=c.layout.rect(c.pos);
         }
         RECT dock{};
         if(IsWindowVisible(app->dock))GetWindowRect(app->dock,&dock);
@@ -86,21 +87,91 @@ void Card::draw(){
         bg=other.get();
     }
     auto* texture=app->raised||app->opaque?nullptr:bg->view();
+    // No visible animation can be drawn until a wallpaper texture arrives.
+    if(texture&&!hasSurface&&climate.sky!=Sky::None)SetTimer(app->root(),ambientTimer,50,nullptr);
+    hasSurface=texture!=nullptr;
     POINT origin{};ClientToScreen(hwnd,&origin);
     RECT bounds=bg->bounds();OffsetRect(&bounds,-origin.x,-origin.y);
     const auto& state=app->state;
-    const auto f=pose.snapshot(app->glass,layout.width(),layout.height(),bounds,true,!texture,shape);
+    auto f=pose.snapshot(app->glass,layout.width(),layout.height(),bounds,true,!texture,shape);
+    StackVisual stack{};
+    const int group=state.stackOf(index);
+    if(group>=0){
+        const auto& pages=state.stacks[group];
+        stack.count=int(pages.members.size());stack.page=pages.active;
+        stack.hover=dragged?0.f:pose.motion.light.x;
+        if(previousPage&&!app->reduced&&!app->contrast){
+            const auto now=GetTickCount64();
+            if(!slideStarted)slideStarted=now;
+            stack.progress=std::min(1.f,float(now-slideStarted)/270.f);
+            if(stack.progress<1.f){
+                stack.direction=slideDirection;
+                stack.previous=previousPage.get();
+                moving=true;
+            }
+        }
+    }
+    if(!stack.previous)previousPage.reset();
+    moving|=elastic.tick(f,dt,app->reduced||app->contrast||app->opaque);
+    moving|=depth.update(f,dt,app->reduced||app->contrast||app->opaque,
+                         app->editing||edit||view.entry.active);
+    if(climate.sky!=Sky::None && texture){
+        const auto now=GetTickCount64();
+        f.rainTime=float((now-app->weatherEpoch)%86400000)/1000.f;
+        f.rainAmount=climate.rain();
+        f.rainSeed=float(index);
+        f.weatherKind=float(int(climate.sky));
+        f.weatherStrength=climate.strength;
+        f.weatherDay=climate.day?1.f:0.f;
+        if(climate.sky==Sky::Fog)condensation.submit(f,now);
+    }
     view.contrast=app->contrast;
     // Readability is a foreground concern. Nothing below changes the glass.
     if(!texture)view.light=false;
     else if(state.inkMode)view.light=state.inkMode==1;
     else view.light=bg->lightBehind(layout.rect(pos),view.light);
+    view.editing=app->editing;
+    view.digital=digital();
+    if(index>=cardCount&&view.kind==Kind::Music)view.music=app->cards[4].view.music;
     gpu->draw(f,shape,texture);
     view.hover=pose.motion.light.x;
     view.pressure=f.pressure;
-    paint(*gpu,state,view,f.w/shape.width,pose.x,pose.y);
+    paint(*gpu,state,view,f.w/shape.width,pose.x+depth.shiftX,pose.y+depth.shiftY,stack);
     gpu->present();
+    if(retiring){
+        HWND old=std::exchange(retiring,nullptr);
+        for(const auto& other:app->cards)if(other.hwnd==old&&!state.slot(other.index).visible){
+            ShowWindow(old,SW_HIDE);break;
+        }
+        if(over){
+            TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,hwnd,0};
+            TrackMouseEvent(&track);
+        }
+    }
     if(app->test){
+        SetPropW(hwnd,L"StackCount",HANDLE(INT_PTR(stack.count)));
+        SetPropW(hwnd,L"WidgetEditing",HANDLE(INT_PTR(view.editing)));
+        SetPropW(hwnd,L"StackPage",HANDLE(INT_PTR(stack.page+1)));
+        SetPropW(hwnd,L"StackSliding",HANDLE(INT_PTR(stack.previous!=nullptr)));
+        SetPropW(hwnd,L"GlassMotion",HANDLE(INT_PTR(app->reduced||app->contrast||app->opaque?1:2)));
+        SetPropW(hwnd,L"GlassFrame",HANDLE(INT_PTR(gpu->frames)));
+        SetPropW(hwnd,L"GlassMoving",HANDLE(INT_PTR(moving)));
+        SetPropW(hwnd,L"HasWallpaper",HANDLE(INT_PTR(hasSurface)));
+        if(std::hypot(f.dragX,f.dragY)>.001f)SetPropW(hwnd,L"DragObserved",HANDLE(INT_PTR(1)));
+        SetPropW(hwnd,L"WeatherAnimation",HANDLE(INT_PTR(1000*climate.rain())));
+        SetPropW(hwnd,L"WeatherKind",HANDLE(INT_PTR(f.weatherKind)));
+        SetPropW(hwnd,L"WeatherTime",HANDLE(INT_PTR(1+std::lround(1000*f.rainTime))));
+        SetPropW(hwnd,L"WeatherWipe",HANDLE(INT_PTR(f.weatherPad)));
+        const float stormPhase=std::fmod(f.rainTime,12.f);
+        SetPropW(hwnd,L"WeatherPulse",HANDLE(INT_PTR(climate.sky==Sky::Storm&&stormPhase>=3.1f&&stormPhase<=3.65f)));
+        SetPropW(hwnd,L"ContentShift",HANDLE(INT_PTR(1000*std::hypot(depth.shiftX,depth.shiftY))));
+        SetPropW(hwnd,L"ElasticJoin",HANDLE(INT_PTR(1000*f.joinAmount)));
+        SetPropW(hwnd,L"ElasticDrag",HANDLE(INT_PTR(1000*std::hypot(f.dragX,f.dragY))));
+        SetPropW(hwnd,L"RainAmount",HANDLE(INT_PTR(1000*f.rainAmount)));
+        SetPropW(hwnd,L"SystemCpu",HANDLE(INT_PTR(1+view.telemetry.load().cpu)));
+        SetPropW(hwnd,L"SystemRam",HANDLE(INT_PTR(1+view.telemetry.load().memory)));
+        SetPropW(hwnd,L"SystemGpu",HANDLE(INT_PTR(1+view.telemetry.load().gpu)));
+        SetPropW(hwnd,L"PowerState",HANDLE(INT_PTR(1+int(view.telemetry.battery.presence))));
         SetPropW(hwnd,L"GlassPreset",HANDLE(INT_PTR(app->glass.preset+1)));
         SetPropW(hwnd,L"GlassPercent",HANDLE(INT_PTR(app->glass.glassPercent()+1)));
     }
@@ -138,7 +209,7 @@ void Card::draw(){
         const auto& v=view.weather;
         if(app->test){
             SetPropW(hwnd,L"WeatherReady",HANDLE(INT_PTR(v.valid && !v.loading && v.error.empty())));
-            SetPropW(hwnd,L"WeatherIdle",HANDLE(INT_PTR(app->state.city.empty() && app->weather.idle() &&
+            SetPropW(hwnd,L"WeatherIdle",HANDLE(INT_PTR(city().empty() && weather.idle() &&
                 !v.valid && !v.loading && v.error.empty() && v.city.empty())));
         }
         else {
@@ -152,51 +223,93 @@ void Card::draw(){
     }
 }
 bool Card::inside(POINT p)const{
+    if(editAction(p)!=None)return true;
     const float zoom=pose.zoomAt(view.pressure);
     return luma::inside(shape,(p.x-pose.x)/zoom+shape.width*.5f,(p.y-pose.y)/zoom+shape.height*.5f);
 }
 int Card::target(POINT p)const{
+    if(app->editing)return editAction(p);
     if(!inside(p))return None;
     const float zoom=pose.zoomAt(view.pressure);
-    return hit(app->state,view,(p.x-pose.x)/zoom+shape.width*.5f,(p.y-pose.y)/zoom+shape.height*.5f);
+    return hit(app->state,view,(p.x-pose.x-depth.shiftX)/zoom+shape.width*.5f,
+               (p.y-pose.y-depth.shiftY)/zoom+shape.height*.5f);
 }
 void Card::pointer(POINT p){
+    const bool wasOver=over;
+    const int priorAction=view.hovered;
     POINT screen=p;ClientToScreen(hwnd,&screen);
     if(held&&!dragged && (std::abs(screen.x-grab.x)>=GetSystemMetricsForDpi(SM_CXDRAG,GetDpiForWindow(hwnd)) ||
                          std::abs(screen.y-grab.y)>=GetSystemMetricsForDpi(SM_CYDRAG,GetDpiForWindow(hwnd)))){
         dragged=true;
         view.pressed=None;
     }
-    if(dragged&&!app->state.locked){
+    if(dragged&&app->editing){
+        drop=screen;
+        app->previewMove(*this,screen,false);
+        p=screen;ScreenToClient(hwnd,&p);
+    }else if(dragged&&!app->state.locked){
         HMONITOR m=MonitorFromPoint(screen,MONITOR_DEFAULTTONEAREST);
         if(m!=monitor)locate(m);
-        std::array<RECT,cardCount> rects{};
-        for(const auto& c:app->cards)if(c.id!=id && c.monitor==monitor && IsWindowVisible(c.hwnd))
-            rects[c.id]=c.layout.rect(c.pos);
+        std::array<RECT,maxCards> rects{};
+        for(const auto& c:app->cards)if(c.index!=index && c.monitor==monitor && IsWindowVisible(c.hwnd))
+            rects[c.index]=c.layout.rect(c.pos);
         auto dest=layout.snap({screen.x-px(gripX*layout.scale),screen.y-px(gripY*layout.scale)},rects);
         if(dest.x!=pos.x||dest.y!=pos.y)moveTo(dest);
         p=screen;ScreenToClient(hwnd,&p);
     }
-    // The isolated music probe supplies its own matching move/leave events.
+    if(dragged&&(app->editing||!app->state.locked)){
+        drop=screen;
+        updateElastic(*this,screen);
+    }
+    // Isolated probes supply their own moves without moving the system cursor.
     if(!over&&!(view.kind==Kind::Music&&app->music.synthetic)&&
-       !(app->test&&app->preview&&view.kind==Kind::Calendar)){
+       !(app->test&&app->state.stackOf(index)>=0)&&
+       !(app->test&&app->preview&&(view.kind==Kind::Calendar||view.kind==Kind::Weather))){
         TRACKMOUSEEVENT tracking{sizeof(tracking),TME_LEAVE,hwnd,0};
         TrackMouseEvent(&tracking);
     }
     over=inside(p);
     pose.dx=p.x-pose.x;pose.dy=p.y-pose.y;
+    if(climate.sky==Sky::Fog&&hasSurface&&over&&!held&&!app->editing){
+        const float zoom=pose.zoomAt(view.pressure);
+        condensation.trace(pose.dx/zoom,pose.dy/zoom,GetTickCount64());
+        dirty=true;
+    }else condensation.end();
     view.hovered=dragged?None:target(p);
-    dirty=true;
+    dirty|=held||wasOver!=over||priorAction!=view.hovered;
 }
 void Card::closeGesture(bool commit){
     if(!held)return;
+    releaseElastic(*this,!commit);
     held=false;
     KillTimer(hwnd,watchdog);
     if(GetCapture()==hwnd)ReleaseCapture();
     view.pressed=None;
-    if(dragged&&!app->state.locked){
+    if(dragged&&app->editing){
+        app->cancelDrag();
+        if(commit)app->previewMove(*this,drop,true);
+        else place();
+    }else if(dragged&&!app->state.locked){
         if(commit){
-            layout.remember(pos,app->state.slots[id],info.szDevice);
+            // Quick drops and unrelated pairs must not bury a card under
+            // another one. Preserve ordinary edge snapping and partial overlap.
+            const RECT body=layout.rect(pos);
+            std::array<RECT,maxCards> others{};
+            bool covered=false;
+            for(const auto& c:app->cards)if(&c!=this&&c.monitor==monitor&&app->state.slot(c.index).visible){
+                auto& other=others[c.index];other=c.layout.rect(c.pos);
+                RECT hit{};
+                if(IntersectRect(&hit,&body,&other))
+                    covered|=10LL*(hit.right-hit.left)*(hit.bottom-hit.top)>7LL*layout.h*std::min(layout.w,c.layout.w);
+            }
+            if(covered){
+                RECT bar{};
+                if(IsWindowVisible(app->dock))GetWindowRect(app->dock,&bar);
+                const auto free=layout.available(pos,others,bar);
+                if(free.x==pos.x&&free.y==pos.y)place();
+                else moveTo(free);
+            }
+            layout.remember(pos,app->state.slot(index),info.szDevice);
             app->save();
         }else place();
     }
@@ -215,7 +328,9 @@ void Card::page(int amount){
     dirty=true;
 }
 void Card::activate(int action){
+    if(action==HideGroup||action==ChangeWidth){command(action);return;}
     if(view.kind==Kind::Music){app->music.action(*app,action,hwnd);return;}
+    if(id==2&&action>=0&&action<Add)action=commitOtherEntries(action);
     if(action==Add)command(AddItem);
     else if(action==TaskSave||action==TaskCancel)finishEntry(action==TaskSave);
     else if(action==ToggleClock)command(ToggleDisplay);
@@ -263,7 +378,7 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
     auto& a=*app;
     POINT p{GET_X_LPARAM(lp),GET_Y_LPARAM(lp)};
     if(!a.awake)return DefWindowProcW(hwnd,msg,wp,lp);
-    if(id==0 && msg==a.taskbar){
+    if(index==0 && msg==a.taskbar){
         SetTimer(hwnd,refresh,400,nullptr);return 0;
     }
     switch(msg){
@@ -276,19 +391,24 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
             GetCursorPos(&p);ScreenToClient(hwnd,&p);
             const int action=target(p);
             auto cursor=dragged?IDC_SIZEALL:action==MusicLyrics||action<None?IDC_ARROW:
-                        action!=None?IDC_HAND:a.state.locked?IDC_ARROW:IDC_SIZEALL;
+                        action!=None?IDC_HAND:!a.editing&&a.state.locked?IDC_ARROW:IDC_SIZEALL;
             SetCursor(LoadCursorW(nullptr,cursor));return TRUE;
         }
         break;
-    case WM_MOUSEMOVE:if(!a.modal)pointer(p);return 0;
-    case WM_MOUSELEAVE:over=false;view.hovered=None;dirty=true;return 0;
+    case WM_MOUSEMOVE:
+        // Moving the HWND itself can queue a new cursor position. An
+        // unbuttoned move is never a drag sample. The button-up or capture
+        // watchdog resolves the gesture even if it ended outside the card.
+        if(!a.modal&&(!held||(wp&MK_LBUTTON)))pointer(p);
+        return 0;
+    case WM_MOUSELEAVE:over=false;condensation.end();view.hovered=None;dirty=true;return 0;
     case WM_LBUTTONDOWN:
         if(!held && !a.modal && inside(p)){
             if(edit && target(p)==None){SetFocus(edit);return 0;}
             pointer(p);
             grab=p;ClientToScreen(hwnd,&grab);
             gripX=(grab.x-pos.x)/layout.scale;gripY=(grab.y-pos.y)/layout.scale;
-            held=true;view.pressed=target(p);
+            held=true;view.pressed=target(p);dirty=true;
             previousForeground=GetForegroundWindow();
             SetCapture(hwnd);SetTimer(hwnd,watchdog,35,nullptr);
         }
@@ -309,10 +429,14 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
         if(held){closeGesture(false);return 0;}
         const int task=target(p);ClientToScreen(hwnd,&p);menu(p,task);return 0;}
     case WM_MOUSEWHEEL:
-        if(edit)return 0;
+        if(edit||!a.state.slot(index).visible)return 0;
         if(!a.modal&&!held){
             wheel+=GET_WHEEL_DELTA_WPARAM(wp);
-            if(std::abs(wheel)>=WHEEL_DELTA){page(-wheel/WHEEL_DELTA);wheel%=WHEEL_DELTA;}
+            if(std::abs(wheel)>=WHEEL_DELTA){
+                const int steps=-wheel/WHEEL_DELTA;wheel%=WHEEL_DELTA;
+                if(!(GET_KEYSTATE_WPARAM(wp)&MK_SHIFT)&&a.cycleStack(index,steps<0?-1:1))return 0;
+                if(!a.editing)page(steps);
+            }
         }
         return 0;
     case WM_CAPTURECHANGED: case WM_CANCELMODE:closeGesture(false);return 0;
@@ -330,26 +454,37 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
             else finishEntry(wp==1);
         }
         return 0;
-    case WM_CLOSE:if(!a.modal)command(showCommand(id));return 0;
+    case WM_CLOSE:if(!a.modal)command(HideGroup);return 0;
     case changed:a.restoreDesktop();return 0;
-    case musicChanged:if(id==0)a.music.poll(a);return 0;
+    case WM_SIZE:
+        if(wp==SIZE_MINIMIZED&&a.state.slot(index).visible)
+            SetTimer(a.root(),desktopTimer,120,nullptr);
+        break;
+    case musicChanged:if(index==0)a.music.poll(a);return 0;
     case WM_SETTINGCHANGE:
         // The shared Dock host handles wallpaper and appearance separately.
         if(wp!=SPI_SETWORKAREA)break;
         [[fallthrough]];
     case WM_DISPLAYCHANGE:case WM_DPICHANGED:
         SetTimer(a.root(),refresh,250,nullptr);break;
-    case WM_TIMECHANGE:a.clock();break;
+    case WM_TIMECHANGE:a.clock();a.scheduleStacks();break;
     case WM_POWERBROADCAST:
+        if(index==0&&wp==PBT_APMPOWERSTATUSCHANGE){a.nextSample=0;a.ambient(true);a.scheduleStacks();}
         if(wp==PBT_APMRESUMEAUTOMATIC||wp==PBT_APMRESUMESUSPEND)SetTimer(a.root(),refresh,350,nullptr);
         break;
     case WM_TIMER:
+        if((wp==desktopFrameTimer||wp==desktopTimer)&&index==0){
+            KillTimer(hwnd,wp);
+            a.restoreDesktop(true);
+        }
+        if(wp==smartTimer&&index==0)a.smartStacks();
+        if(wp==ambientTimer&&index==0)a.ambient();
         if(wp==caretTimer&&edit){
             view.entry.caret=!view.entry.caret;
             dirty=true;
         }
-        if(wp==musicTimer&&id==0)a.music.poll(a);
-        if(wp==forecastTimer && !a.modal)a.weather.poll(a);
+        if(wp==musicTimer&&index==0)a.music.poll(a);
+        if(wp==forecastTimer && id==3 && !a.modal)weather.poll(a);
         if(wp==tick)a.clock();
         if(wp==refresh&&!a.modal && std::none_of(a.cards.begin(),a.cards.end(),[](auto& c){return c.held;})){
             KillTimer(hwnd,refresh);a.refreshAll(true);

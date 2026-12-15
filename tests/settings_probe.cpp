@@ -6,6 +6,7 @@
 #include <shellapi.h>
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -18,8 +19,13 @@ constexpr auto settingsClass = L"LumaTiles.Settings";
 constexpr auto dockClass = L"LumaDock.Window";
 constexpr auto cardClass = L"LumaWidgets.Card";
 constexpr PCWSTR cards[] = {L"LumaWidgets.Clock", L"LumaWidgets.Calendar",
-                             L"LumaWidgets.Tasks", L"LumaWidgets.Weather", L"LumaWidgets.Music"};
-static_assert(std::size(cards)==widgets::cardCount);
+    L"LumaWidgets.Tasks", L"LumaWidgets.Weather", L"LumaWidgets.Music",
+    L"LumaWidgets.System.5", L"LumaWidgets.Battery.6", L"LumaWidgets.Clock.7", L"LumaWidgets.Weather.8"};
+constexpr int primary[]={0,1,3,5,4};
+constexpr int groupControls[]={200,201,208,239,213};
+constexpr unsigned clockBit=1,agendaBit=2,weatherBit=4,devicesBit=8,musicBit=16;
+constexpr unsigned initialGroups=clockBit|agendaBit|weatherBit|musicBit;
+constexpr unsigned allGroups=initialGroups|devicesBit;
 constexpr int listId = 1100, up = 1101, down = 1102, unpin = 1103;
 constexpr int glass = 20, wallpaperMode = 40;
 constexpr int appearancePage = 1200, dockPage = 1201, pinsPage = 1202, widgetsPage = 1203;
@@ -28,7 +34,10 @@ constexpr int dockScale = 10, widgetScale = 400, hideDock = 1220;
 constexpr int lightTheme = 1231, purple = 1241, back = 1250, forward = 1251, search = 1252;
 constexpr int quit = 7, done = 1113, zoom = 1253;
 constexpr int taskTint = 216;
-constexpr int general = 1300, sizes = 1301, dates = 1302, widthChoice = 1310;
+constexpr int general=1300,catalog=1301,profiles=1302,sizes=1303,dates=1304;
+constexpr int finishEditing=1305,widthChoice=1310;
+constexpr int libraryId=5000,groupId=5100,layoutName=5050,layoutSave=5051;
+constexpr auto libraryClass=L"LumaTiles.Library";
 constexpr int dateGrid = 1320, datePrevious = 1321, dateNext = 1322, dateToday = 1323;
 constexpr int dateTitle = 1324, dateSave = 1325, dateCancel = 1326, dateList = 1327;
 constexpr int dateRemove = 1328, dateEdit = 1329;
@@ -142,13 +151,38 @@ struct Child {
     }
     void pane(int selected)const{
         click(selected);
-        for(int id : {general,sizes,dates})
+        for(int id : {general,catalog,profiles,sizes,dates})
             check(send(control(id),BM_GETCHECK)==(id==selected?BST_CHECKED:BST_UNCHECKED),
                   "widget pane selection");
         for(int id : {200,widthChoice,dateGrid,dateTitle}){
             HWND w=GetDlgItem(window(settingsClass),id);
             const int paneId=id==200?general:id==widthChoice?sizes:dates;
             check(owns(w)&&bool(IsWindowVisible(w))==(paneId==selected),"unexpected widget pane visibility");
+        }
+        const auto host=window(settingsClass);
+        check(!GetDlgItem(host,1306)&&!GetDlgItem(host,202),"redundant stack pane or single reminder switch");
+        const bool editing=selected==catalog||selected==profiles;
+        const auto library=GetDlgItem(host,libraryId);
+        check(!window(libraryClass,nullptr,nullptr,false),"unexpected top-level library window");
+        check(bool(IsWindowVisible(GetDlgItem(host,finishEditing)))==editing,"incorrect Done visibility");
+        check(bool(library&&IsWindowVisible(library))==editing,"incorrect library visibility");
+        if(editing){
+            check(owns(library)&&GetParent(library)==host&&GetAncestor(library,GA_ROOT)==host&&
+                (GetWindowLongPtrW(library,GWL_STYLE)&WS_CHILD)&&
+                FindWindowExW(host,nullptr,libraryClass,nullptr)==library,"editor is not embedded in settings");
+            check(bool(IsWindowVisible(GetDlgItem(library,layoutName)))==(selected==profiles),"profile edit visibility");
+            check(bool(IsWindowVisible(GetDlgItem(library,layoutSave)))==(selected==profiles),"profile save visibility");
+            for(int i=0;i<int(std::size(groupControls));++i){
+                const HWND w=GetDlgItem(library,groupId+i);
+                check(owns(w)&&IsWindowEnabled(w)&&bool(IsWindowVisible(w))==(selected==catalog),"group visibility switch");
+                check(send(w,BM_GETCHECK)==send(GetDlgItem(host,groupControls[i]),BM_GETCHECK),"group state in both panes");
+            }
+            for(int id:{5122,5123,5128}){
+                const HWND w=GetDlgItem(library,id);
+                check(owns(w)&&bool(IsWindowVisible(w))==(selected==catalog),"fixed weather controls");
+            }
+            for(int id:{5010,5020,5030,5110,5120,5121,5124,5125,5126,5127})
+                check(!GetDlgItem(library,id),"obsolete custom stack or individual add control");
         }
     }
     LPARAM previewPoint(HWND w, int xPercent, int yPercent) const {
@@ -264,7 +298,7 @@ struct Child {
                                 1230, lightTheme, 1232, 1240, purple, 1242, 1243, 1244, 1245, 1246, 1247});
         verify(dockPage, {5, dockScale, 30, 31, 32, dockPreview, hideDock});
         verify(pinsPage, {3, 4, listId, up, down, unpin});
-        verify(widgetsPage, {general, sizes, dates, 95, 200, 201, 202, 203, 204, 205, 206, 208, 209, 212, 213, 214,
+        verify(widgetsPage, {general, catalog, profiles, sizes, dates, 240, 95, 200, 201, 239, 203, 204, 205, 206, 208, 209, 212, 213, 214,
                              215, 216, 217, 218, 219, 220, 221, 300, 301, 302, widgetScale, 1110, 1111, 1112});
         // The isolated fixture never selects a city or starts forecast requests.
         for (int id : {210, 211}) {
@@ -355,23 +389,164 @@ void corners(const Child& app, const fs::path& capture={}) {
     }
 }
 
-using Widths = std::array<bool,widgets::cardCount>;
+// Non-input Win32 desktops have no WGC compositor surface. This optional
+// path asks only the probe's own Settings HWND to paint itself and its
+// children. The ordinary --capture pass still checks composited pixels.
+void printSettings(const Child& app,const fs::path& file){
+    const auto panel=app.window(settingsClass);
+    RECT bounds{};
+    check(app.owns(panel)&&GetClientRect(panel,&bounds)&&!IsRectEmpty(&bounds),"settings print bounds");
+    const int w=bounds.right,h=bounds.bottom;
+    check(w<=4096&&h<=4096,"oversized test window");
+    std::vector<BYTE> pixels(size_t(w)*h*4);
+    BITMAPINFO info{};
+    info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth=w;info.bmiHeader.biHeight=-h;
+    info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
+    HDC dc=CreateCompatibleDC(nullptr);
+    void* memory{};
+    HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&memory,nullptr,0);
+    HRGN clip=CreateRectRgn(0,0,0,0);
+    const bool available=dc&&bitmap&&memory&&clip&&GetWindowRgn(panel,clip)==COMPLEXREGION;
+    bool printed=false;
+    if(available){
+        auto previous=SelectObject(dc,bitmap);
+        printed=app.owns(panel)&&PrintWindow(panel,dc,PW_CLIENTONLY)&&app.owns(panel);
+        GdiFlush();
+        if(printed){
+            std::memcpy(pixels.data(),memory,pixels.size());
+            // GDI draws BGRX. The actual Win32 region supplies coverage.
+            for(int y=0;y<h;++y)for(int x=0;x<w;++x)
+                pixels[(size_t(y)*w+x)*4+3]=PtInRegion(clip,x,y)?255:0;
+        }
+        SelectObject(dc,previous);
+    }
+    if(clip)DeleteObject(clip);
+    if(bitmap)DeleteObject(bitmap);
+    if(dc)DeleteDC(dc);
+    check(printed,"PrintWindow failed for settings");
+    auto wic=winrt::create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
+    winrt::com_ptr<IWICStream> stream;
+    winrt::check_hresult(wic->CreateStream(stream.put()));
+    winrt::check_hresult(stream->InitializeFromFilename(file.c_str(),GENERIC_WRITE));
+    winrt::com_ptr<IWICBitmapEncoder> png;
+    winrt::check_hresult(wic->CreateEncoder(GUID_ContainerFormatPng,nullptr,png.put()));
+    winrt::check_hresult(png->Initialize(stream.get(),WICBitmapEncoderNoCache));
+    winrt::com_ptr<IWICBitmapFrameEncode> frame;
+    winrt::check_hresult(png->CreateNewFrame(frame.put(),nullptr));
+    winrt::check_hresult(frame->Initialize(nullptr));
+    winrt::check_hresult(frame->SetSize(w,h));
+    auto format=GUID_WICPixelFormat32bppBGRA;
+    winrt::check_hresult(frame->SetPixelFormat(&format));
+    check(format==GUID_WICPixelFormat32bppBGRA,"settings PNG format");
+    winrt::check_hresult(frame->WritePixels(h,w*4,UINT(pixels.size()),pixels.data()));
+    winrt::check_hresult(frame->Commit());
+    winrt::check_hresult(png->Commit());
+    note("PASS printed owned settings HWND "+file.filename().string());
+}
+
+void exerciseLibrary(const Child& app,const fs::path& dir,bool shots,bool print=false){
+    auto host=app.window(settingsClass);
+    app.click(240);
+    app.until("editor in the same settings window",[&]{
+        return app.window(settingsClass)==host&&IsWindowVisible(GetDlgItem(host,libraryId))&&
+            app.send(app.control(catalog),BM_GETCHECK)==BST_CHECKED;
+    });
+    check(!app.window(libraryClass,nullptr,nullptr,false),"fixed stacks spawned a floating editor");
+    const auto library=app.control(libraryId);
+    auto capture=[&](PCWSTR name){
+        if(!shots)return;
+        if(print){Sleep(480);printSettings(app,dir/name);}
+        else corners(app,dir/name);
+    };
+    app.pane(catalog);
+    capture(L"library.png");
+    app.pane(profiles);
+    const auto field=GetDlgItem(library,layoutName);
+    check(app.owns(field)&&app.send(field,EM_GETLIMITTEXT)==widgets::maxProfileName,"layout name field");
+    constexpr auto name=L"日常桌面";
+    check(app.send(field,WM_SETTEXT,0,LPARAM(name))!=0,"enter layout name");
+    const auto clockWindow=app.window(cardClass,cards[0]);
+    app.until("desktop enters edit mode",[&]{return app.owns(clockWindow)&&GetPropW(clockWindow,L"WidgetEditing");});
+    app.click(1114);
+    app.until("minimized settings retain the draft field",[&]{
+        return IsIconic(host)&&app.owns(field)&&app.owns(library)&&!GetPropW(clockWindow,L"WidgetEditing");
+    });
+    app.send(host,WM_SYSCOMMAND,SC_RESTORE);
+    app.until("restore embedded editor after minimize",[&]{
+        return !IsIconic(host)&&IsWindowVisible(field)&&app.owns(field)&&app.owns(library)&&
+               GetPropW(clockWindow,L"WidgetEditing");
+    });
+    note("PASS minimization suspends desktop editing and restores the embedded profile draft");
+    app.pane(catalog);
+    app.pane(profiles);
+    wchar_t draft[widgets::maxProfileName+1]{};
+    check(app.control(libraryId)==library&&GetDlgItem(library,layoutName)==field&&
+          app.send(field,WM_GETTEXT,std::size(draft),LPARAM(draft))>0&&!wcscmp(draft,name),
+          "lost profile draft on pane switch");
+    check(PostMessageW(field,WM_KEYDOWN,VK_RETURN,1),"send Enter to the name field");
+    app.until("Enter saves a named layout without closing settings",[&]{
+        widgets::State state;
+        return app.window(settingsClass)==host&&widgets::loadState(dir,state)&&!state.profiles.empty()&&
+               state.profiles.back()==state.capture(name)&&app.send(field,WM_GETTEXTLENGTH)==0;
+    });
+    capture(L"layouts.png");
+    app.click(finishEditing);
+    app.until("Done returns to the general widget pane",[&]{
+        return app.window(settingsClass)==host&&!app.owns(library)&&
+            !app.window(libraryClass,nullptr,nullptr,false)&&
+            app.send(app.control(general),BM_GETCHECK)==BST_CHECKED&&IsWindowVisible(GetDlgItem(host,240));
+    });
+    app.verifyPage(widgetsPage);
+    note("PASS fixed group controls, no custom stack controls, retained draft, Enter save and Done in one settings window");
+}
+
+void libraryOnly(const fs::path& exe,const fs::path& dir){
+    widgets::State seed;
+    auto work=seed.capture(L"专注工作");
+    work.slots[0].visible=work.slots[3].visible=work.slots[4].visible=false;
+    work.zoom=90;work.locked=true;
+    seed.profiles.push_back(work);
+    check(widgets::saveState(dir,seed),"seed gallery test");
+    Child app(exe,dir);
+    app.ready();
+    app.click(lightTheme);
+    app.navigate(widgetsPage);
+    exerciseLibrary(app,dir,true,true);
+    app.navigate(appearancePage);
+    app.click(1232);
+    app.navigate(widgetsPage);
+    app.pane(catalog);
+    Sleep(480);
+    printSettings(app,dir/L"library-dark.png");
+    app.click(finishEditing);
+    app.send(app.dockWindow(),WM_CLOSE);
+    app.exited();
+}
+
+using Widths = std::array<bool,3>;
 
 void verifyWidths(const Child& app,const fs::path& dir,const Widths& expected) {
     app.until("saved width choices match controls and visible windows",[&]{
         widgets::State s;
-        if(!widgets::loadState(dir,s)||s.doubleWidth!=expected)return false;
-        for(int i=0;i<widgets::cardCount;++i){
-            if(i>0&&i<4)for(int option=0;option<2;++option){
-                const auto w=app.control(widthChoice+2*(i-1)+option);
+        if(!widgets::loadState(dir,s)||s.stacks.size()!=4||s.extras.size()!=4)return false;
+        if(s.wideAt(0)||s.wideAt(7)||!s.wideAt(4))return false;
+        for(int i=0;i<int(expected.size());++i){
+            const int group=s.stackOf(primary[1+i]);
+            if(group<0)return false;
+            for(int member:s.stacks[group].members)if(s.wideAt(member)!=expected[i])return false;
+            for(int option=0;option<2;++option){
+                const auto w=app.control(widthChoice+2*i+option);
                 if(app.send(w,BM_GETCHECK)!=(expected[i]==bool(option)?BST_CHECKED:BST_UNCHECKED))return false;
             }
+        }
+        for(int i=0;i<int(std::size(cards));++i){
             HWND w=app.window(cardClass,cards[i]);
-            if(!s.slots[i].visible){if(w)return false;continue;}
+            if(!s.slot(i).visible){if(w)return false;continue;}
             RECT r{};
             if(!w||!GetWindowRect(w,&r))return false;
             const int width=r.right-r.left,height=r.bottom-r.top;
-            if(height<=0||(expected[i]?2*width<3*height:width!=height))return false;
+            if(height<=0||(s.wideAt(i)?2*width<3*height:width!=height))return false;
         }
         return true;
     });
@@ -554,10 +729,10 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
         note("PASS drag previews glass without writing and cancellation restores the committed value");
     }
     app.setGlass(37);
-    expectDock("37 percent glass persisted on Dock and five windows",[&](const dock::Config& c){
+    expectDock("37 percent glass persisted on Dock and visible groups",[&](const dock::Config& c){
         if(c.glassPercent()!=37||INT_PTR(GetPropW(app.dockWindow(),L"GlassPercent"))!=38)return false;
-        for(auto name:cards){
-            HWND w=app.window(cardClass,name);
+        for(int index:{0,1,3,4}){
+            HWND w=app.window(cardClass,cards[index]);
             if(!w||INT_PTR(GetPropW(w,L"GlassPercent"))!=38)return false;
         }
         return true;
@@ -648,10 +823,17 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
 
     auto visible = [&](const Child& child, unsigned mask) {
         widgets::State state;
-        if (!widgets::loadState(dir, state)) return false;
-        for (int i = 0; i < widgets::cardCount; ++i) {
-            bool expected = (mask & (1u << i)) != 0;
-            if (state.slots[i].visible != expected ||
+        if (!widgets::loadState(dir, state)||state.stacks.size()!=4||state.extras.size()!=4)return false;
+        std::array<bool,std::size(cards)> live{};
+        for(int k=0;k<int(std::size(primary));++k){
+            const int index=primary[k],g=state.stackOf(index);
+            if((g<0)!=(index==4))return false;
+            const int front=g<0?index:state.stacks[g].members[state.stacks[g].active];
+            live.at(front)=(mask&(1u<<k))!=0;
+        }
+        for(int i=0;i<int(live.size());++i){
+            const bool expected=live[i];
+            if (state.slot(i).visible != expected ||
                 (child.window(cardClass, cards[i]) != nullptr) != expected) return false;
         }
         return true;
@@ -659,10 +841,10 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     app.navigate(dockPage);
     const HWND host = app.dockWindow();
     auto expectVisibility = [&](bool hidden) {
-        app.until("saved visibility, actual Dock and five independent widgets", [&] {
+        app.until("saved visibility, actual Dock and active group pages", [&] {
             dock::Config c;
             return app.owns(host) && app.dockWindow() == host && (IsWindowVisible(host) != FALSE) == !hidden &&
-                   dock::load(dir.wstring(), c) && c.hidden == hidden && visible(app, 31);
+                   dock::load(dir.wstring(), c) && c.hidden == hidden && visible(app, initialGroups);
         });
         app.verifyVisibility(hidden);
     };
@@ -682,17 +864,17 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     expectVisibility(true);
     app.click(hideDock);
     expectVisibility(false);
-    note("PASS hidden Dock restored through tray, all five cards retained");
+    note("PASS hidden Dock restored through tray, fixed groups retained");
     app.navigate(widgetsPage);
     app.pane(sizes);
-    Widths expected=widgets::defaultWidths;
+    Widths expected={true,true,false};
     verifyWidths(app,dir,expected);
-    for(int i=1;i<=3;++i){
+    for(int i=0;i<int(expected.size());++i){
         expected[i]=!expected[i];
-        app.click(widthChoice+2*(i-1)+int(expected[i]));
+        app.click(widthChoice+2*i+int(expected[i]));
         verifyWidths(app,dir,expected);
     }
-    note("PASS three independent widget widths, square clock and fixed wide player");
+    note("PASS shared group widths, square clocks and fixed wide player");
     if(shots)corners(app,dir/L"sizes.png");
     const auto events=exerciseDates(app,dir,shots);
     app.pane(general);
@@ -711,14 +893,14 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     app.key(taskTint+2,VK_LEFT);
     checkTint(app,1);
     note("PASS task color follows text by default and selects blue then green by click and keyboard");
-    app.click(202);
-    app.until("hide reminders before adding from settings",[&]{return visible(app,27);});
+    app.click(201);
+    app.until("hide agenda before adding from settings",[&]{return visible(app,initialGroups&~agendaBit);});
     app.click(95);
     HWND input{};
     app.until("settings opens an inline editor on the restored card",[&]{
         HWND tasks=app.window(cardClass,L"LumaWidgets.Tasks");
         input=tasks?GetDlgItem(tasks,100):nullptr;
-        return visible(app,31)&&app.owns(input)&&IsWindowVisible(input)&&GetPropW(tasks,L"TaskEntryLength");
+        return visible(app,initialGroups)&&app.owns(input)&&IsWindowVisible(input)&&GetPropW(tasks,L"TaskEntryLength");
     });
     check(!app.window(L"#32770"),"unexpected task dialog from settings");
     app.send(input,WM_CHAR,L'试',1);
@@ -727,17 +909,21 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
         return !app.owns(input)&&app.window(settingsClass);
     });
     note("PASS settings restores a hidden reminder card for inline input and allows cancel");
+    app.click(1112);
+    app.until("calendar returns to front", [&]{return app.window(cardClass,cards[1])&&!app.window(cardClass,cards[2]);});
+    app.click(239);
+    app.until("enable both device pages via one switch", [&]{return visible(app,allGroups);});
     app.click(204);
     app.until("hide all", [&] { return visible(app, 0); });
     app.click(204);
-    app.until("show all", [&] { return visible(app, 31); });
+    app.until("show all", [&] { return visible(app, allGroups); });
     app.click(213);
-    app.until("hide only music", [&] { return visible(app, 15); });
+    app.until("hide only music", [&] { return visible(app, allGroups&~musicBit); });
     app.click(208);
-    app.until("hide weather", [&] { return visible(app, 7); });
+    app.until("hide weather", [&] { return visible(app, clockBit|agendaBit|devicesBit); });
     app.click(201);
-    app.until("hide calendar", [&] { return visible(app, 5); });
-    note("PASS group and individual widget visibility, disk and actual windows agree");
+    app.until("hide agenda", [&] { return visible(app, clockBit|devicesBit); });
+    note("PASS fixed group visibility, disk and actual windows agree");
     app.click(1111);
     app.click(206);
     app.click(301);
@@ -750,7 +936,8 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     app.setByKey(widgetScale, VK_HOME, 75);
     auto preferences = [&](bool digital) {
         widgets::State s;
-        return widgets::loadState(dir, s) && s.locked && s.digital == digital && s.zoom == 75 &&
+        return widgets::loadState(dir,s)&&s.stackOf(0)>=0&&s.locked&&s.slot(7).visible==digital&&
+               s.slot(0).visible!=digital&&s.zoom==75&&
                s.inkMode == 1 && s.city.empty() && !s.musicOnline && s.tasks.size() == 1 &&
                s.tasks[0].text == task && s.tasks[0].done;
     };
@@ -785,7 +972,7 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     restarted.slider(dockScale, 70, 140, 140);
     restarted.verifyVisibility(false);
     note("PASS restored static wallpaper, theme, accent, visibility and icon scale");
-    restarted.until("visibility after restart", [&] { return visible(restarted, 5); });
+    restarted.until("visibility after restart", [&] { return visible(restarted, clockBit|devicesBit); });
     // Force a fresh write from both live models to verify they actually read the files.
     restarted.navigate(widgetsPage);
     restarted.pane(sizes);
@@ -809,6 +996,9 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
         dock::Config c;
         return dock::load(dir.wstring(), c) && c.paths == paths && appearance(c);
     });
+    restarted.navigate(widgetsPage);
+    restarted.pane(general);
+    exerciseLibrary(restarted,dir,shots);
     restarted.send(restarted.dockWindow(), WM_CLOSE);
     restarted.exited();
     note("PASS restart retained both configurations and order, clean shutdown");
@@ -818,7 +1008,8 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
 int wmain(int argc, wchar_t** argv) {
     try {
         const bool shots=argc==4&&!wcscmp(argv[3],L"--capture");
-        check(argc == 3||shots, "usage: settings_probe.exe path/to/LumaTiles.exe new-directory [--capture]");
+        const bool library=argc==4&&!wcscmp(argv[3],L"--library");
+        check(argc == 3||shots||library, "usage: settings_probe.exe path/to/LumaTiles.exe new-directory [--capture|--library]");
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         struct Apartment{~Apartment(){winrt::uninit_apartment();}} apartment;
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -829,7 +1020,8 @@ int wmain(int argc, wchar_t** argv) {
         check(fs::create_directories(dir), "refusing to reuse an existing test directory");
         logFile.open(dir / L"settings-probe.log");
         check(logFile.good(), "open probe log");
-        exercise(exe, dir, shots);
+        if(library)libraryOnly(exe,dir);
+        else exercise(exe, dir, shots);
         return 0;
     } catch (const winrt::hresult_error& e) {
         note("FAIL WGC "+winrt::to_string(e.message()));

@@ -77,7 +77,7 @@ class App {
     WallpaperWatch sources;
     WallpaperFeed feed;
     WallpaperCadence cadence;
-    std::array<HWND,1+widgets::cardCount> previousTargets{};
+    std::array<HWND,1+widgets::maxCards> previousTargets{};
     ULONGLONG nextVisibility{};
     unsigned visibleMask{},generation=1,samples{},uploads{},misses{},pauses{};
     ULONGLONG readTime{},uploadPixels{};

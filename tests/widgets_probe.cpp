@@ -17,6 +17,7 @@ namespace fs = std::filesystem;
 using widgets::State;
 using namespace std::chrono_literals;
 constexpr auto clockName = L"LumaWidgets.Clock";
+constexpr auto digitalName = L"LumaWidgets.Clock.7";
 constexpr auto calendarName = L"LumaWidgets.Calendar";
 constexpr auto tasksName = L"LumaWidgets.Tasks";
 constexpr auto weatherName = L"LumaWidgets.Weather";
@@ -61,6 +62,7 @@ struct Process {
     const fs::path& dir;
     HANDLE process{};
     DWORD pid{};
+    bool opticalPreview=false;
     explicit Process(const fs::path& folder) : dir(folder) {}
     Process(const Process&) = delete;
     Process& operator=(const Process&) = delete;
@@ -76,6 +78,7 @@ struct Process {
     void launch(const fs::path& exe,bool preview=false) {
         std::wstring cmd = L"\"" + exe.wstring() + L"\" \"--data-dir=" +
                            dir.wstring() + L"\" --test";
+        opticalPreview=preview;
         if(preview)cmd+=L" --preview";
         STARTUPINFOW si{};
         si.cb = sizeof si;
@@ -87,10 +90,10 @@ struct Process {
         process = pi.hProcess;
         pid = pi.dwProcessId;
         note("Launched PID " + std::to_string(pid));
-        until("Dock and five cards in the same PID", [&]{ return dock() && allCards(); }, 20s);
+        until("Dock and visible cards in the same PID", [&]{ return dock() && allCards(); }, 20s);
         Sleep(200);
         checkDock(dock());
-        note("PASS Dock + clock + calendar + tasks + weather + music all owned by PID " + std::to_string(pid));
+        note("PASS Dock and visible pages owned by PID " + std::to_string(pid));
     }
     HWND find(PCWSTR name, PCWSTR cls=cardClass) const {
         if (!process || WaitForSingleObject(process, 0) != WAIT_TIMEOUT) return nullptr;
@@ -99,8 +102,24 @@ struct Process {
         return f.found;
     }
     HWND dock() const { return find(nullptr, dockClass); }
+    HWND one(PCWSTR a,PCWSTR b)const{
+        const auto first=find(a),second=find(b);
+        return first&&second?nullptr:first?first:second;
+    }
+    HWND clockPage()const{return one(clockName,digitalName);}
+    HWND agendaPage()const{return one(calendarName,tasksName);}
     bool allCards() const {
-        return find(clockName) && find(calendarName) && find(tasksName) && find(weatherName) && find(musicName);
+        if(opticalPreview)
+            return find(clockName)&&find(calendarName)&&find(tasksName)&&find(weatherName)&&find(musicName);
+        return clockPage()&&agendaPage()&&find(weatherName)&&find(musicName);
+    }
+    HWND showAgenda(PCWSTR name) const {
+        if(!find(name))post(agendaPage(),WM_MOUSEWHEEL,MAKEWPARAM(0,-WHEEL_DELTA));
+        until("agenda page rendered",[&]{
+            HWND w=find(name);
+            return w&&w==agendaPage()&&GetPropW(w,L"GlassFrame")&&!GetPropW(w,L"StackSliding");
+        });
+        return find(name);
     }
     void checkDock(HWND expected) const {
         require(owns(expected) && expected == dock() && !IsIconic(expected), "Dock still visible");
@@ -140,14 +159,14 @@ struct Process {
         // checking the preset from its most recently presented frame.
         post(dock(), WM_APP + 51);
         until("shared preset presented and persisted", [&] {
-            for (HWND w : {dock(),find(clockName),find(calendarName),find(tasksName),find(weatherName),find(musicName)}) {
+            for (HWND w : {dock(),clockPage(),agendaPage(),find(weatherName),find(musicName)}) {
                 if (!owns(w) || reinterpret_cast<INT_PTR>(GetPropW(w, L"GlassPreset")) != preset+1)
                     return false;
             }
             ::dock::Config config;
             return ::dock::load(dir.wstring(), config) && config.material == preset;
         });
-        note("PASS " + name + " on Dock and five cards, saved to Dock config");
+        note("PASS " + name + " on Dock and all visible primary pages, saved to Dock config");
     }
     void setGlass(HWND source, int preset, const char* description) const {
         post(source, WM_COMMAND, WPARAM(20 + preset));
@@ -219,14 +238,14 @@ struct Process {
         RECT body=rect(find(musicName));
         int pad=MulDiv(widgets::margin,body.bottom-body.top,widgets::side+2*widgets::margin);
         InflateRect(&body,-pad,-pad);
-        for(auto sibling:{clockName,calendarName,tasksName,weatherName}){
-            RECT r=rect(find(sibling)),overlap{};
+        for(auto sibling:{clockPage(),agendaPage(),find(weatherName)}){
+            RECT r=rect(sibling),overlap{};
             InflateRect(&r,-pad,-pad);
             require(!IntersectRect(&overlap,&body,&r),"music body overlaps another card");
         }
         post(panel, WM_COMMAND, musicCommand);
         until("hide only music", [&]{return !find(musicName);});
-        require(find(clockName)&&find(calendarName)&&find(tasksName)&&find(weatherName),"music hidden independently");
+        require(clockPage()&&agendaPage()&&find(weatherName),"music hidden independently");
         expect("hide music and keep online lyrics off", [](const State& s){return !s.slots[4].visible && !s.musicOnline;});
         post(panel, WM_COMMAND, musicCommand);
         until("restore music", [&]{return allCards();});
@@ -234,21 +253,21 @@ struct Process {
     }
     void exerciseWeather() const {
         HWND panel=dock();
-        const auto tasks=rect(find(tasksName)), weather=rect(find(weatherName));
+        const auto tasks=rect(agendaPage()), weather=rect(find(weatherName));
         require(weather.right-weather.left==tasks.right-tasks.left &&
                 weather.bottom-weather.top==tasks.bottom-tasks.top,"weather size matches reminders");
         // A floating Dock can displace the weather widget into the next column.
         int pad=MulDiv(widgets::margin,weather.bottom-weather.top,widgets::side+2*widgets::margin);
         RECT body=weather;
         InflateRect(&body,-pad,-pad);
-        for(auto sibling:{clockName,calendarName,tasksName}){
-            RECT r=rect(find(sibling)),overlap{};
+        for(auto sibling:{clockPage(),agendaPage()}){
+            RECT r=rect(sibling),overlap{};
             InflateRect(&r,-pad,-pad);
             require(!IntersectRect(&overlap,&body,&r),"weather body overlaps another card");
         }
         post(panel, WM_COMMAND, weatherCommand);
         until("hide weather alone", [&]{return !find(weatherName);});
-        require(find(clockName) && find(calendarName) && find(tasksName) && find(musicName),"only weather hidden");
+        require(clockPage()&&agendaPage()&&find(musicName),"only weather hidden");
         expect("Dock hides weather", [](const State& s){return !s.slots[3].visible && s.city.empty();});
         checkDock(panel);
         post(panel, WM_COMMAND, weatherCommand);
@@ -465,21 +484,28 @@ void run(const fs::path& exe, const fs::path& dir) {
     child.launch(exe);
     child.expectWeatherIdle("first start without a city");
     const auto dock = child.dock();
-    HWND clock = child.find(clockName), calendar = child.find(calendarName), tasks = child.find(tasksName);
-    child.dimensions(clock, 0);
-    child.dimensions(calendar, 1);
-    child.dimensions(tasks, 2);
-    child.dimensions(child.find(weatherName), 3);
-    child.dimensions(child.find(musicName), 4);
+    HWND clock=child.find(clockName),calendar=child.showAgenda(calendarName);
+    State layout;
+    layout.doubleWidth[1]=layout.doubleWidth[2]=true;
+    child.dimensions(clock,0,layout);
+    child.dimensions(calendar,1,layout);
+    child.dimensions(child.find(weatherName),3,layout);
+    child.dimensions(child.find(musicName),4,layout);
     child.exerciseMusic();
     child.exerciseWeather();
-    child.click(clock, 84, 84);
-    child.expect("digital clock", [](const State& s){ return s.digital; });
+    child.click(clock,84,84);
+    child.expect("digital clock", [&](const State& s){
+        return s.stackOf(0)>=0&&s.stackOf(0)==s.stackOf(7)&&s.slot(7).visible&&s.digitalAt(7)&&
+               child.find(digitalName)&&!child.find(clockName);
+    });
+    clock=child.find(digitalName);
     child.click(calendar, 143, 22);
     child.until("calendar next", [&]{ return reinterpret_cast<INT_PTR>(GetPropW(calendar,L"MonthOffset")) == 1; });
     child.click(calendar, 40, 22);
     child.until("calendar today", [&]{ return child.owns(calendar) && !GetPropW(calendar,L"MonthOffset"); });
     note("PASS calendar navigation and today");
+    const HWND tasks=child.showAgenda(tasksName);
+    child.dimensions(tasks,2,layout);
     child.submitTask(false);
     child.expect("Chinese task", [](const State& s){
         return s.tasks.size() == 1 && s.tasks[0].text == reminder && !s.tasks[0].done;
@@ -507,6 +533,7 @@ void run(const fs::path& exe, const fs::path& dir) {
     note("PASS check and uncheck animation lifecycle");
     child.setGlass(clock, 1, "clock selects");
     child.setGlass(tasks, 2, "tasks select");
+    calendar=child.showAgenda(calendarName);
     child.setGlass(calendar, 0, "calendar selects");
     child.setGlass(child.find(weatherName), 2, "weather selects");
     child.setGlass(child.find(musicName), 0, "music selects");
@@ -520,15 +547,15 @@ void run(const fs::path& exe, const fs::path& dir) {
         child.expectGlass(2, "ink change preserved");
     }
     child.post(dock, WM_COMMAND, 201);
-    child.until("hide calendar", [&]{ return !child.find(calendarName); });
+    child.until("hide agenda", [&]{ return !child.find(calendarName)&&!child.find(tasksName); });
     child.checkDock(dock);
-    require(child.find(clockName) && child.find(tasksName) && child.find(weatherName) && child.find(musicName), "only calendar hidden");
-    child.expect("Dock hides calendar", [](const State& s){ return !s.slots[1].visible; });
+    require(child.clockPage()&&child.find(weatherName)&&child.find(musicName),"only agenda hidden");
+    child.expect("Dock hides entire agenda", [](const State& s){return !s.slot(1).visible&&!s.slot(2).visible;});
     child.post(dock, WM_COMMAND, 201);
-    child.until("show calendar", [&]{ return child.find(calendarName); });
-    child.expect("Dock restores calendar", [](const State& s){ return s.slots[1].visible; });
+    child.until("show agenda", [&]{return child.find(calendarName)&&!child.find(tasksName);});
+    child.expect("Dock restores agenda", [](const State& s){return s.slot(1).visible&&!s.slot(2).visible;});
     child.post(dock, WM_COMMAND, 204);
-    child.until("hide all cards", [&]{ return !child.find(clockName) && !child.find(calendarName)
+    child.until("hide all cards", [&]{ return !child.find(clockName) && !child.find(digitalName) && !child.find(calendarName)
                                                && !child.find(tasksName) && !child.find(weatherName)
                                                && !child.find(musicName); });
     child.checkDock(dock);
@@ -538,29 +565,29 @@ void run(const fs::path& exe, const fs::path& dir) {
     child.expectGlass(2, "reshown cards retained");
     child.expectWeatherIdle("all widgets hidden and restored");
     note("PASS Dock hides/restores all cards and remains visible and responsive");
-    clock = child.find(clockName);
+    clock = child.find(digitalName);
     child.drag(clock, true);
     auto moved = child.drag(clock, false);
     auto before = child.expect("saved clock position", [](const State& s){
-        return s.slots[0].placed && s.digital && completed(s);
+        return s.slot(0).placed&&s.slot(7).placed&&s.slot(7).visible&&s.digitalAt(7)&&completed(s);
     });
     child.checkDock(dock);
     child.close();
     child.launch(exe);
     child.expectGlass(2, "restart restored");
     child.expectWeatherIdle("restart without a city");
-    auto after = Process::rect(child.find(clockName));
+    auto after = Process::rect(child.find(digitalName));
     require(std::abs(moved.left-after.left) <= 2 && std::abs(moved.top-after.top) <= 2,
             "position across restart");
     child.expect("restart retained settings and tasks", [&](const State& s){
         return completed(s) && s.slots[0].x == before.slots[0].x &&
-               s.slots[0].y == before.slots[0].y && s.digital && s.slots[1].visible &&
+               s.slots[0].y == before.slots[0].y && s.slot(7).visible && s.digitalAt(7) && s.slots[1].visible &&
                s.slots[3].visible && s.city.empty() && s.latitude==0 && s.longitude==0 && s.inkMode == 1 &&
                s.slots[4].visible && !s.musicOnline;
     });
-    child.click(child.find(clockName), 84, 84);
-    child.expect("live restored clock toggles back and retains task", [](const State& s){
-        return !s.digital && completed(s);
+    child.click(child.find(digitalName), 84, 84);
+    child.expect("live restored clock toggles back and retains task", [&](const State& s){
+        return !s.digitalAt(0)&&s.slot(0).visible&&child.find(clockName)&&!child.find(digitalName)&&completed(s);
     });
     child.close();
 }

@@ -1,4 +1,5 @@
 #include "App.h"
+#include "../DesktopLayer.h"
 #include "TaskLayout.h"
 #include <commctrl.h>
 #include <windowsx.h>
@@ -39,12 +40,20 @@ void Card::layoutEntry(){
     if(!view.entry.text.empty())readEntry();
 }
 
-void Card::beginEntry(int index,HWND owner){
+int Card::commitOtherEntries(int task){
+    const int count=int(app->state.tasks.size());
+    for(auto& c:app->cards)if(&c!=this&&c.edit)c.finishEntry(true,false);
+    // A newly committed row is prepended to the shared list.
+    return task>=0&&task<count?task+int(app->state.tasks.size())-count:task;
+}
+void Card::beginEntry(int taskIndex,HWND owner){
     if(edit){SetForegroundWindow(hwnd);SetFocus(edit);return;}
     if(app->locked||monitor==app->fullscreen)return;
     auto& state=app->state;
-    if(!state.slots[id].visible){
-        state.slots[id].visible=true;
+    if(app->activeCard(index)!=index)app->cycleStack(index,1);
+    if(app->activeCard(index)!=index)return;
+    if(!state.slot(index).visible){
+        state.slot(index).visible=true;
         app->refreshAll(false);
         app->save();
     }
@@ -62,10 +71,10 @@ void Card::beginEntry(int index,HWND owner){
     view.focus=view.pressed=view.hovered=None;
     over=false;
     view.entry.active=true;
-    view.entry.task=index;
+    view.entry.task=taskIndex;
     layoutEntry();
     SendMessageW(edit,EM_SETLIMITTEXT,120,0);
-    if(index>=0)SetWindowTextW(edit,state.tasks[index].text.c_str());
+    if(taskIndex>=0)SetWindowTextW(edit,state.tasks[taskIndex].text.c_str());
     SetWindowPos(hwnd,HWND_TOP,0,0,0,0,stackFlags|SWP_SHOWWINDOW);
     ShowWindow(edit,SW_SHOWNA);
     SetForegroundWindow(hwnd);
@@ -119,8 +128,11 @@ void Card::finishEntry(bool accept,bool restore){
         if(editId>=0&&editId<int(list.size()))list[editId].text=std::move(text);
         else if(editId<0&&list.size()<128){
             list.insert(list.begin(),Task{std::move(text)});
-            view.firstTask=0;
-            view.effects.clear();
+            for(auto& c:app->cards)if(c.id==2){
+                c.view.firstTask=0;
+                c.view.effects.clear();
+                c.view.hovered=None;
+            }
         }
         app->save();
     }
@@ -128,7 +140,7 @@ void Card::finishEntry(bool accept,bool restore){
     if(restore)restoreFocus();
     else returnFocus=nullptr;
     if(!app->raised&&!app->preview&&IsWindow(hwnd))
-        SetWindowPos(hwnd,HWND_BOTTOM,0,0,0,0,stackFlags);
+        SetWindowPos(hwnd,luma::desktop::anchor(),0,0,0,0,stackFlags);
 }
 
 LRESULT CALLBACK Card::editProc(HWND child,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data){

@@ -18,6 +18,26 @@ struct Layout {
     POINT limit(POINT pos) const {
         return {std::clamp(pos.x,work.left,work.left+xRange()),std::clamp(pos.y,work.top,work.top+yRange())};
     }
+    // Pack unpinned groups in two columns. A switch of front page must
+    // never cost another cell or alter the placement of any other group.
+    POINT fixedPosition(int index,const State& state)const{
+        const int inset=px(24*scale),pitch=px((side+gap)*scale);
+        const int right=work.right-inset;
+        int row=0,open=-1;
+        for(int id:{0,1,3,5,4}){
+            const int g=state.stackOf(id);
+            if(g>=0)id=state.stacks[g].members[state.stacks[g].active];
+            if(!state.slot(id).visible||state.slot(id).placed)continue;
+            const bool large=state.wideAt(id);
+            int x=right-px((large?wide:side)*scale);
+            int y;
+            if(large)y=row++;
+            else if(open<0)y=open=row++;
+            else {y=open;open=-1;x-=pitch;}
+            if(index==id)return limit({x,work.top+inset+y*pitch});
+        }
+        return position(int(state.kindAt(index)),state.slot(index));
+    }
     POINT position(int index,const Slot& slot) const {
         if(slot.placed) return limit({work.left+px(float(slot.x*xRange())),work.top+px(float(slot.y*yRange()))});
         int offset=px((side+gap)*scale);
@@ -42,7 +62,8 @@ struct Layout {
     }
     // Resolve collisions during auto-placement and explicit changes in size.
     // Do not move a previously pinned sibling to make space for a larger card.
-    POINT available(POINT preferred,const std::array<RECT,cardCount>& occupied,RECT dock) const {
+    template<size_t N=cardCount>
+    POINT available(POINT preferred,const std::array<RECT,N>& occupied,RECT dock) const {
         auto free=[&](POINT point,int spacing){
             RECT body=rect(point),overlap{};
             if(IntersectRect(&overlap,&body,&dock))return false;
@@ -55,7 +76,7 @@ struct Layout {
         // work area. Test these edges rather than scanning screen pixels.
         for(int spacing:{px(gap*scale),0}){
             const int inset=spacing?px(24*scale):0;
-            using Edges=std::array<LONG,3+2*(cardCount+1)>;
+            using Edges=std::array<LONG,3+2*(N+1)>;
             Edges xs{preferred.x,work.right-w-inset},ys{preferred.y,work.top+inset};
             int count=2;
             auto add=[&](const RECT& r,int pad){
@@ -84,7 +105,8 @@ struct Layout {
         s.y=double(p.y-work.top)/std::max(1,yRange());
     }
     // Snap to working-area insets, align sibling edges or leave one grid gap.
-    POINT snap(POINT p,const std::array<RECT,cardCount>& others) const {
+    template<size_t N=cardCount>
+    POINT snap(POINT p,const std::array<RECT,N>& others) const {
         int threshold=px(8*scale), pitch=px(gap*scale), inset=px(24*scale);
         auto best=[](LONG origin,LONG& current,LONG candidate,int thresholdPx){
             if(std::abs(origin-candidate)<thresholdPx) {current=candidate;return int(std::abs(origin-candidate));}
@@ -109,7 +131,8 @@ inline Layout measure(RECT w,unsigned dpi,int zoom,int index,bool musicVisible=t
     zoom=std::clamp(zoom,minZoom,maxZoom);
     const bool calendar=widths[int(Kind::Calendar)];
     const bool paired=!widths[int(Kind::Tasks)]&&!widths[int(Kind::Weather)];
-    const bool large=index==int(Kind::Music)||(index!=int(Kind::Clock)&&widths[index]);
+    const bool large=index>=cardCount?index==int(Kind::System):
+        index==int(Kind::Music)||(index!=int(Kind::Clock)&&widths[index]);
     float s=std::min({dpi/96.f*zoom*.01f,(w.right-w.left)/(wide+48.f),(w.bottom-w.top)/(3*side+2*gap+48.f)});
     // Prefer a clock beside the wide calendar, or above it in portrait.
     // Allow the music row to wrap to a second column on short displays.

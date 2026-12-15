@@ -42,7 +42,7 @@ struct Popup {
 }
 
 std::wstring MusicController::summary(const App& app)const{
-    if(!app.state.slots[slot].visible)return L"已隐藏";
+    if(!app.visibleKind(Kind::Music))return L"已隐藏";
     const auto& v=app.cards[slot].view.music;
     if(!v.track.connected)return L"等待播放";
     if(v.track.buffering)return L"缓冲中";
@@ -58,12 +58,12 @@ void MusicController::stop(App& app){
     monitor.stop();
     app.cards[slot].view.music={};
     correction={};sessionOffset=0;
-    nextVisibility=0;covered=false;
+    nextVisibility=0;covered=false;visibleMask=0;
 }
 
 void MusicController::sync(App& app){
     auto& card=app.cards[slot];
-    if(!app.awake||app.locked||!app.state.slots[slot].visible||app.preview||
+    if(!app.awake||app.locked||!app.visibleKind(Kind::Music)||app.preview||
         (app.test&&!synthetic&&!liveTest)){
         stop(app);
         card.view.music.status=L"在网易云播放歌曲后自动连接";
@@ -99,7 +99,9 @@ void MusicController::poll(App& app){
     KillTimer(app.root(),musicTimer);
     auto& card=app.cards[slot];
     if(!started||app.locked)return;
-    if(card.monitor==app.fullscreen){monitor.showMeter(false);return;}
+    if(!std::any_of(app.cards.begin(),app.cards.end(),[&](const Card& c){
+        return c.view.kind==Kind::Music&&app.state.slot(c.index).visible&&c.monitor!=app.fullscreen;
+    })){monitor.showMeter(false);return;}
     const auto before=summary(app);
     auto& v=card.view.music;
     auto t=monitor.snapshot();
@@ -147,16 +149,22 @@ void MusicController::poll(App& app){
     // Do not spend animation frames under an opaque window. Keep the media
     // clock running so the first visible frame is already in sync.
     const auto now=GetTickCount64();
-    if(now>=nextVisibility||app.raised||card.held){
+    if(now>=nextVisibility||card.held){
         nextVisibility=now+700;
-        bool hidden=!app.test&&!app.raised&&!card.held&&
-            (IsIconic(card.hwnd)||!dock::visibleGlass(std::span<const HWND>(&card.hwnd,1)));
-        if(covered&&!hidden)dirty=true;
-        covered=hidden;
+        std::array<HWND,maxCards> windows{};
+        unsigned mask=0;
+        for(const auto& c:app.cards)if(c.id==slot&&app.state.slot(c.index).visible&&c.monitor!=app.fullscreen){
+            if(app.test||app.raised||c.held)mask|=1u<<c.index;
+            else if(!IsIconic(c.hwnd))windows[c.index]=c.hwnd;
+        }
+        if(!app.test&&!app.raised)mask|=dock::visibleGlass(windows);
+        if(mask&~visibleMask)dirty=true;
+        visibleMask=mask;
+        covered=!mask;
     }
     const bool meter=!covered && old.connected && old.netease;
     monitor.showMeter(meter);
-    if(!covered&&dirty)card.dirty=true;
+    if(!covered&&dirty)for(auto& c:app.cards)if(visibleMask&(1u<<c.index))c.dirty=true;
     if(covered)SetTimer(app.root(),musicTimer,740,nullptr);
     else if(old.playing&&!old.buffering){
         UINT wait=(meter||timed)&&!app.reduced?50:app.test||longLine?100:meter?220:350;

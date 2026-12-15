@@ -6,6 +6,13 @@
 #include "WidgetArt.h"
 #include "Weather.h"
 #include "Music.h"
+#include "EditGrid.h"
+#include "Library.h"
+#include "Elastic.h"
+#include "Atmosphere.h"
+#include "DepthMotion.h"
+#include "StackRules.h"
+#include <deque>
 #include <shellapi.h>
 #include <chrono>
 #include <map>
@@ -20,21 +27,38 @@ constexpr UINT_PTR tick=1, refresh=2, settle=3, watchdog=4, forecastTimer=5, mus
 constexpr UINT musicChanged=WM_APP+13;
 constexpr UINT endEntry=WM_APP+14;
 constexpr UINT_PTR caretTimer=7;
+constexpr UINT_PTR ambientTimer=8;
+constexpr UINT_PTR smartTimer=9;
+constexpr UINT_PTR desktopTimer=10;
+constexpr UINT_PTR desktopFrameTimer=11;
 constexpr UINT stackFlags=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE;
 enum Command:int {
     OpenMaterial=94,AddItem=95,EditItem,RemoveItem,ToggleDisplay,Focus,OpenSettings=100,
     ShowCard=200,Show=203,ToggleAll=204,Reset,Lock,Refresh,
     ShowWeather=208,ChooseCity,ClearCity,UpdateWeather,WeatherInfo,
-    ShowMusic=213,MusicOptions,MusicOnline,TaskTint=216,Ink=300,Size=400
+    ShowMusic=213,MusicOptions,MusicOnline,TaskTint=216,
+    ShowDevices=239,EditDesktop=240,HideGroup,ChangeWidth,Ink=300,Size=400
 };
 constexpr int showCommand(int id){return id==4?ShowMusic:id==3?ShowWeather:ShowCard+id;}
 constexpr wchar_t windowClass[]=L"LumaWidgets.Card";
-constexpr const wchar_t* names[]={L"LumaWidgets.Clock",L"LumaWidgets.Calendar",L"LumaWidgets.Tasks",L"LumaWidgets.Weather",L"LumaWidgets.Music"};
-constexpr const wchar_t* labels[]={L"时钟",L"日历",L"提醒事项",L"天气",L"网易云音乐"};
+constexpr const wchar_t* names[]={L"LumaWidgets.Clock",L"LumaWidgets.Calendar",L"LumaWidgets.Tasks",L"LumaWidgets.Weather",L"LumaWidgets.Music",L"LumaWidgets.System",L"LumaWidgets.Battery"};
+constexpr const wchar_t* labels[]={L"时钟",L"日历",L"提醒事项",L"天气",L"网易云音乐",L"系统状态",L"电池"};
 struct App;
 struct Card {
     App* app{};
-    int id{};
+    int id{}; // Kind, stable across instances
+    int index{}; // Position in App::cards and State::slot
+    WeatherController weather;
+    Elastic elastic;
+    DepthMotion depth;
+    WeatherLayer climate;
+    Condensation condensation;
+    ULONGLONG nextWeatherFrame=0;
+    bool hasSurface=false;
+    bool& digital();
+    bool& wideFlag();
+    const std::wstring& city() const;
+    int editAction(POINT local) const;
     HWND hwnd{};
     HMONITOR monitor{};
     MONITORINFOEXW info{};
@@ -46,11 +70,17 @@ struct Card {
     View view;
     std::wstring weatherStatus;
     bool dirty=true, moving=false, over=false, held=false, dragged=false, keyMode=false;
-    POINT grab{};
+    POINT grab{},drop{};
     float gripX=0,gripY=0;
     HWND previousForeground{},returnFocus{};
     steady_clock::time_point last{};
     int wheel=0;
+    StackTiming timing;
+    ULONGLONG keepLoadUntil=0;
+    std::unique_ptr<View> previousPage;
+    ULONGLONG slideStarted=0;
+    int slideDirection=1;
+    HWND retiring{};
     HWND edit{};
     HFONT editFont{};
     bool composing=false;
@@ -58,6 +88,7 @@ struct Card {
     void layoutEntry();
     void readEntry();
     void finishEntry(bool accept,bool restore=true);
+    int commitOtherEntries(int task);
     static LRESULT CALLBACK editProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
     void locate(HMONITOR m);
     void moveTo(POINT p);
@@ -85,8 +116,53 @@ struct App {
     std::function<luma::Backdrop*(HMONITOR)> sharedWallpaper;
     std::function<void(const wchar_t*)> warn;
     std::function<void()> preferencesChanged;
-    std::array<Card,cardCount> cards;
-    WeatherController weather;
+    std::deque<Card> cards=std::deque<Card>(cardCount);
+    WeatherController& weather=cards[3].weather;
+    Library library;
+    int libraryTheme=0,libraryAccent=0;
+    GridOverlay grid;
+    Telemetry telemetry;
+    ULONGLONG weatherEpoch=0;
+    ULONGLONG nextSample=0,nextExposure=0;
+    unsigned exposedMask=0;
+    bool samplingLoad=false,samplingPower=false;
+    void ambient(bool checkExposure=false);
+    std::function<void()> leaveEditor;
+    bool editing=false;
+    struct Placement {
+        HMONITOR monitor{};
+        MONITORINFOEXW info{};
+        Layout layout{};
+        GridPlan plan{};
+    };
+    Placement placement(Kind kind,bool large,POINT screen,int moving);
+    void commitPlacement(int index,const Placement& dest);
+    void previewMove(Card& card,POINT screen,bool commit);
+    void cancelDrag();
+    void createCard(int index,Kind kind);
+    // DXGI can dispatch sent Win32 messages during Present/ResizeBuffers.
+    // Destruction and compaction are only safe between frame batches.
+    std::deque<std::function<void()>> editorChanges;
+    void flushEditorChanges();
+    void restoreProfile(const Profile& profile);
+    void resizeWidget(int index);
+    void beginEditing();
+    void embedEditor(HWND parent,RECT bounds,int dpi,bool profiles);
+    void toggleGroup(int index,HWND owner=nullptr);
+    void turnStack(int group,int page,int direction,bool manual);
+    bool cycleStack(int index,int direction);
+    int activeCard(int index)const;
+    bool shown(int index)const;
+    bool displayDigital()const;
+    void syncStacks();
+    void resizeStack(int index,bool large);
+    void scheduleStacks();
+    void smartStacks();
+    void endEditing(bool notify=true,bool keepPanel=false);
+    bool saveProfile(std::wstring name);
+    void applyProfile(int index);
+    void deleteProfile(int index);
+    bool visibleKind(Kind kind) const;
     MusicController music;
     std::map<HMONITOR,std::unique_ptr<luma::Backdrop>> backgrounds;
     UINT taskbar=RegisterWindowMessageW(L"TaskbarCreated");
@@ -100,12 +176,15 @@ struct App {
     void resetGraphics(luma::Renderer& renderer);
     void refreshAll(bool reload,int resizing=-1);
     void setZoom(int percent);
+    bool resolveOverlaps(bool persist);
     void setWide(Kind kind,bool wideCard);
     void clock();
     void save();
     void notifyPreferences() const {if(preferencesChanged)preferencesChanged();}
     void raise(HWND below=HWND_TOP);
-    void restoreDesktop();
+    std::function<void(HWND)> desktopChanged;
+    bool desktopActive=false;
+    void restoreDesktop(bool settled=false);
     void report(const wchar_t*);
     void mount(HWND host,const fs::path& directory,luma::Renderer& renderer,bool isolatedTest,bool proof);
     void stop();

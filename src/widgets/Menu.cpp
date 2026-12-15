@@ -1,20 +1,35 @@
 #include "App.h"
+#include "FixedStacks.h"
 namespace widgets {
 void Card::command(int cmd,int task,HWND owner){
     auto& a=*app;auto& s=a.state;
     if(a.modal)return;
+    if(cmd==EditDesktop){a.beginEditing();return;}
+    if(cmd==HideGroup){if(s.slot(index).visible)a.toggleGroup(index);return;}
+    if(cmd==ChangeWidth){a.resizeWidget(index);return;}
     if(cmd>=20 && cmd<=22){PostMessageW(a.dock,WM_COMMAND,cmd,0);return;}
     if(cmd==OpenSettings||cmd==OpenMaterial){PostMessageW(a.dock,WM_COMMAND,cmd,0);return;}
     if(cmd==Show){a.raise(owner);return;}
     if(cmd==Reset){
-        s.slots={};s.doubleWidth=defaultWidths;s.zoom=100;s.locked=false;
-        a.save();a.raise(owner);return;
+        State defaults;
+        useFixedStacks(defaults);
+        s.zoom=defaults.zoom;s.locked=false;
+        for(auto& c:a.cards){
+            auto& slot=s.slot(c.index);
+            slot={};
+            slot.visible=a.activeCard(c.index)==c.index;
+            c.wideFlag()=defaults.wideAt(c.id);
+            c.timing={};
+        }
+        a.raise(owner);a.resolveOverlaps(true);a.save();return;
     }
     if(cmd==Refresh){PostMessageW(a.dock,WM_COMMAND,8,0);return;}
     if(cmd==ToggleAll){
-        const bool any=std::any_of(s.slots.begin(),s.slots.end(),[](auto& v){return v.visible;});
-        for(auto& v:s.slots)v.visible=!any;
-        a.refreshAll(false);a.save();return;
+        const bool any=s.anyVisible();
+        for(auto& c:a.cards)s.slot(c.index).visible=!any;
+        a.refreshAll(false);
+        if(!any)a.resolveOverlaps(true);
+        a.save();return;
     }
     if(cmd==Focus){
         SetForegroundWindow(hwnd);SetFocus(hwnd);keyMode=true;
@@ -22,19 +37,22 @@ void Card::command(int cmd,int task,HWND owner){
             id==4?(view.music.track.canToggle?MusicPlay:MusicLyrics):Add;
         dirty=true;return;
     }
-    if(cmd==ToggleDisplay){s.digital=!s.digital;a.clock();a.cards[0].dirty=true;a.save();return;}
-    if(cmd>=ChooseCity && cmd<=WeatherInfo){a.weather.command(a,cmd,owner);return;}
+    if(cmd==ToggleDisplay){
+        if(id==0&&!a.cycleStack(index,1)){digital()=!digital();a.clock();dirty=true;a.save();}
+        return;
+    }
+    if(cmd>=ChooseCity && cmd<=WeatherInfo){
+        (id==3?weather:a.cards[a.activeCard(3)].weather).command(a,cmd,owner);return;
+    }
     if(cmd==MusicOptions||cmd==MusicOnline){a.music.action(a,cmd,owner);return;}
+    if(cmd==ShowDevices){a.toggleGroup(int(Kind::System),owner);return;}
     if((cmd>=ShowCard && cmd<ShowCard+3)||cmd==ShowWeather||cmd==ShowMusic){
-        int k=cmd==ShowWeather?3:cmd==ShowMusic?4:cmd-ShowCard;
-        auto& slot=s.slots[k];
-        slot.visible=!slot.visible;
-        a.refreshAll(false);
-        if(slot.visible && a.raised)SetWindowPos(a.cards[k].hwnd,owner,0,0,0,0,stackFlags|SWP_SHOWWINDOW);
-        a.save();return;
+        a.toggleGroup(cmd==ShowWeather?3:cmd==ShowMusic?4:cmd-ShowCard,owner);
+        return;
     }
     if(cmd==AddItem||cmd==EditItem||cmd==RemoveItem){
-        auto& card=a.cards[2];
+        auto& card=id==2?*this:a.cards[2];
+        task=card.commitOtherEntries(task);
         if(!owner)owner=card.hwnd;
         if(cmd!=AddItem && (task<0||task>=int(s.tasks.size())))return;
         if(cmd==AddItem&&s.tasks.size()>=128){a.warn(L"已达 128 条，请先删除已完成的事项。");return;}
@@ -47,7 +65,7 @@ void Card::command(int cmd,int task,HWND owner){
         const auto query=L"删除这条提醒事项？\n\n"+s.tasks[task].text;
         if(MessageBoxW(owner,query.c_str(),L"LumaTiles",MB_YESNO|MB_DEFBUTTON2|MB_ICONQUESTION)==IDYES){
             s.tasks.erase(s.tasks.begin()+task);
-            card.view.effects.clear();
+            for(auto& c:a.cards)if(c.id==2){c.view.effects.clear();c.page(0);}
         }
         a.modal=false;
         card.view.hovered=None;card.over=false;card.page(0);
@@ -73,13 +91,15 @@ void App::addMaterialMenu(HMENU parent)const{
 }
 void App::addMenu(HMENU parent){
     if(!awake)return;
+    add(parent,EditDesktop,L"编辑桌面小组件…(&E)");
     auto m=sub(parent,L"桌面小组件(&G)");
     auto& s=state;
-    for(int i=0;i<cardCount;i++){
-        auto title=std::wstring(labels[i])+L"(&"+std::to_wstring(i+1)+L")";
-        add(m,showCommand(i),title.c_str(),s.slots[i].visible);
-    }
-    const bool any=std::any_of(s.slots.begin(),s.slots.end(),[](auto& v){return v.visible;});
+    add(m,ShowCard,L"时钟(&1)",shown(0));
+    add(m,ShowCard+1,L"日历与提醒事项(&2)",shown(1));
+    add(m,ShowWeather,L"多城市天气(&3)",shown(3));
+    if(cards.size()>5)add(m,ShowDevices,L"系统状态与电池(&4)",shown(5));
+    add(m,ShowMusic,L"网易云音乐(&5)",shown(4));
+    const bool any=s.anyVisible();
     split(m);
     if(any)add(m,Show,L"临时显示在前台");
     add(m,ToggleAll,any?L"全部隐藏(&A)":L"全部显示(&A)");
@@ -96,7 +116,8 @@ void App::addMenu(HMENU parent){
 }
 bool App::handle(int action){
     if(!awake || modal)return false;
-    if((action>=ShowCard && action<=ShowWeather)||action==ShowMusic||(action>=Ink && action<=Ink+2)||(action>=Size && action<=Size+2)){
+    if(action==EditDesktop){beginEditing();return true;}
+    if((action>=ShowCard && action<=ShowWeather)||action==ShowMusic||action==ShowDevices||(action>=Ink && action<=Ink+2)||(action>=Size && action<=Size+2)){
         cards[0].command(action);return true;
     }
     return false;
@@ -108,6 +129,7 @@ void App::settingsCommand(int action,HWND owner){
 void Card::menu(POINT p,int task){
     auto& a=*app;
     if(a.modal||held)return;
+    if(id==2)task=commitOtherEntries(task);
     a.modal=true;
     auto& s=a.state;
     HMENU m=CreatePopupMenu();
@@ -116,14 +138,14 @@ void Card::menu(POINT p,int task){
             add(m,EditItem,L"编辑提醒事项…");add(m,RemoveItem,L"删除这条提醒…");
         }
         add(m,AddItem,L"添加提醒事项…");
-    }else if(id==0)add(m,ToggleDisplay,s.digital?L"切换为表盘":L"切换为数字时钟");
+    }else if(id==0)add(m,ToggleDisplay,digital()?L"切换为表盘":L"切换为数字时钟");
     else if(id==1)add(m,Today,L"回到本月");
     else if(id==4){
         add(m,MusicOptions,L"歌词选项…");
         add(m,MusicOnline,L"在线匹配歌词",s.musicOnline);
     }else if(id==3){
-        add(m,ChooseCity,s.city.empty()?L"选择城市…":L"更换城市…");
-        if(!s.city.empty()){
+        add(m,ChooseCity,city().empty()?L"选择城市…":L"更换城市…");
+        if(!city().empty()){
             AppendMenuW(m,MF_STRING|(view.weather.loading?MF_GRAYED:0),UpdateWeather,L"刷新天气");
             add(m,ClearCity,L"清除城市");
         }
@@ -131,7 +153,9 @@ void Card::menu(POINT p,int task){
     }
     split(m);
     add(m,OpenSettings,L"LumaTiles 设置…(&S)");
-    add(m,showCommand(id),L"隐藏此组件");add(m,Focus,L"键盘操作");
+    if(resizable(view.kind))add(m,ChangeWidth,wideFlag()?L"切换为 1 × 1":L"切换为 1 × 2");
+    add(m,HideGroup,s.stackOf(index)>=0?L"隐藏整组":L"隐藏此组件");
+    if(id<cardCount)add(m,Focus,L"键盘操作");
     a.addMaterialMenu(m);
     a.addMenu(m);
     add(m,Refresh,L"刷新壁纸");
@@ -145,7 +169,7 @@ void Card::menu(POINT p,int task){
     if(selected==Today)activate(Today);
     else if(selected==7)PostMessageW(a.dock,WM_CLOSE,0,0);
     else if(selected)command(selected,task);
-    if(selected==OpenSettings||selected==OpenMaterial)returnFocus=nullptr;
+    if(selected==OpenSettings||selected==OpenMaterial||selected==EditDesktop)returnFocus=nullptr;
     else if(!keyMode&&!edit)restoreFocus();
 }
 void Card::restoreFocus(){

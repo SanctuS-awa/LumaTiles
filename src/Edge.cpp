@@ -1,4 +1,5 @@
 #include "Edge.h"
+#include "DesktopLayer.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -63,12 +64,14 @@ void reserveCompanion(RECT screen,RECT& work,UINT dpi) {
 struct Probe {
     HWND panel;
     const edge::Surface& surface;
+    HWND desktop=nullptr;
     bool above = true, covered = false, fullyCovered = false;
     bool fullscreen = false, checkedCenter = false;
 };
 
 BOOL CALLBACK inspect(HWND w, LPARAM context) {
     auto& probe = *reinterpret_cast<Probe*>(context);
+    if(w==probe.desktop)return FALSE;
     if (w == probe.panel) {
         probe.above = false;
         return !probe.checkedCenter;
@@ -366,6 +369,10 @@ void Edge::refresh() {
     }
     surface_.panel = panel;
     Probe probe{hwnd_, surface_};
+    // During Win+D the foreground icon host occludes windows under it.
+    // A fullscreen application behind it must not suppress desktop widgets.
+    const HWND desktop=luma::desktop::host();
+    if(luma::desktop::foreground(desktop,GetForegroundWindow()))probe.desktop=desktop;
     EnumWindows(inspect, reinterpret_cast<LPARAM>(&probe));
     fullscreen_ = probe.fullscreen;
     const bool visible = IsWindowVisible(hwnd_) && !IsIconic(hwnd_);

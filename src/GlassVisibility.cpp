@@ -6,7 +6,7 @@
 
 namespace dock {
 namespace {
-constexpr size_t capacity=1 + widgets::cardCount;
+constexpr size_t capacity=1 + widgets::maxCards;
 static_assert(capacity <= sizeof(unsigned) * 8);
 
 struct Scan {

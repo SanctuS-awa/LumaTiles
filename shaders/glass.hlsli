@@ -36,7 +36,6 @@ struct GlassRays {
     float2 offset;       // in stage axes, normalized by the visible short side
     float backReflectance;
     float exitSine;      // unclamped, >= 1 means no direct transmission
-    float2 touch;        // stage distance to contact in aperture radii
 };
 
 float2 GlassRotate(float2 v, float2 cs) {
@@ -93,7 +92,6 @@ GlassRays GlassTrace(GlassSurface g, GlassLoad load, GlassMapping mapping) {
     result.offset = offset;
     result.backReflectance = back;
     result.exitSine = sqrt(sin2);
-    result.touch = (position - load.contact) / (0.5 * g.span);
     return result;
 }
 

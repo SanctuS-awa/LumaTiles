@@ -47,6 +47,21 @@ bool SettingsWindow::show(){
 
 #include "SettingsDates.inl"
 
+void SettingsWindow::focusLibrary(){
+    if(!ready)return;
+    if(GetWindowTextLengthW(search))SetWindowTextW(search,L"");
+    widgetPane=Catalog;
+    navigate(Widgets,false);
+    sync();
+    SetFocus(child(WidgetTab+int(Catalog)));
+}
+void SettingsWindow::leaveLibrary(){
+    if(!ready||page!=Widgets||!libraryPane())return;
+    widgetPane=General;
+    sync();
+    SetFocus(child(WidgetTab));
+    RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+}
 void SettingsWindow::focusMaterial(){
     if(!ready)return;
     navigate(Look,false);
@@ -54,6 +69,7 @@ void SettingsWindow::focusMaterial(){
 }
 
 void SettingsWindow::close(){
+    if(app.desk.editing||app.desk.library.hwnd)app.desk.endEditing(false);
     if(hwnd)DestroyWindow(hwnd);
 }
 
@@ -133,21 +149,24 @@ void SettingsWindow::create(){
     button(Unpin,L"移除",732,533,76,28,Danger);
 
     scope=Widgets;
-    group(WidgetTab,514,20,294,{L"常规",L"组件尺寸",L"特殊日期"});
-    button(widgets::Show,L"临时显示",619,73,91,27);
-    button(widgets::ToggleAll,L"全部隐藏",717,73,91,27);
-    for(int i=0;i<widgets::cardCount;++i){
-        const int y=127+i*44;
-        button(widgets::showCommand(i),widgets::labels[i],748,y-16,46,32,Switch);
-        switch(i){
+    group(WidgetTab,438,20,370,{L"常规",L"智能叠放",L"我的布局",L"组件尺寸",L"特殊日期"});
+    button(FinishEditing,L"完成",739,62,69,26,Primary);
+    button(widgets::EditDesktop,L"调整位置",510,70,102,27);
+    button(widgets::Show,L"临时显示",619,70,91,27);
+    button(widgets::ToggleAll,L"全部隐藏",717,70,91,27);
+    for(const auto& row:widgetRows){
+        const int y=row.mid;
+        button(row.index==5?int(widgets::ShowDevices):widgets::showCommand(row.index),row.title,748,y-16,46,32,Switch);
+        switch(row.index){
         case 0:group(Analog,583,y-14,144,{L"表盘",L"数字"});break;
-        case 1:button(ThisMonth,L"回到本月",635,y-13,92,26);break;
-        case 2:
+        case 1:
+            button(ThisMonth,L"回到本月",529,y-32,92,26);
+            button(widgets::AddItem,L"添加事项",628,y-32,99,26);
             for(int j=0;j<widgets::taskTintCount;++j){
                 const auto name=std::wstring(L"提醒事项勾选色，")+widgets::taskColors[j].name;
-                button(widgets::TaskTint+j,name.c_str(),j?487+(j-1)*26:424,y-15,j?26:62,30,Tint);
+                button(widgets::TaskTint+j,name.c_str(),j?597+(j-1)*26:534,y+4,j?26:62,30,Tint);
             }
-            button(widgets::AddItem,L"添加事项",628,y-13,99,26);break;
+            break;
         case 3:
             button(widgets::ChooseCity,L"选择城市…",628,y-13,99,26);
             button(widgets::UpdateWeather,L"刷新",602,y-13,58,26);
@@ -319,7 +338,7 @@ void SettingsWindow::searchChanged(){
         L"外观 深色 浅色 自动 主题 强调色 色彩 统一材质 玻璃材质 均衡 清透 厚晶 动态壁纸 节能 静态 刷新 wallpaper theme",
         L"程序坞 dock 图标 大小 尺寸 位置 底部 隐藏 显示 隐藏程序坞 停靠 缩放",
         L"固定应用 启动 添加 移除 排序 快捷方式 app",
-        L"桌面小组件 时钟 日历 提醒事项 待办 勾选色 勾选颜色 粒子 天气 城市 网易云音乐 播放 暂停 在线歌词 同步 封面 字体 颜色 大小 锁定 布局 组件尺寸 1×1 1×2 方形 横向 特殊日期 事件 纪念日 生日 widget music lyrics"};
+        L"桌面小组件 系统状态 CPU GPU 内存 电池 电量 充电 硬件 编辑桌面 编辑小组件 调整位置 我的布局 网格 智能叠放 多城市天气 自动切换 stack 时钟 日历 提醒事项 待办 勾选色 勾选颜色 粒子 天气 城市 网易云音乐 播放 暂停 在线歌词 同步 封面 字体 颜色 大小 锁定 布局 组件尺寸 1×1 1×2 方形 横向 特殊日期 事件 纪念日 生日 widget music lyrics"};
     matches=0;
     for(int i=0;i<All;++i)if(!*query||FindStringOrdinal(FIND_FROMSTART,keywords[i],-1,query,-1,TRUE)>=0)
         matches|=1<<i;
@@ -334,7 +353,9 @@ void SettingsWindow::navigate(Page next,bool focus,bool record){
             auto match=[&](PCWSTR terms){
                 return FindStringOrdinal(FIND_FROMSTART,terms,-1,query,-1,TRUE)>=0;
             };
-            widgetPane=match(L"特殊日期 事件 纪念日 生日")?Dates:
+            widgetPane=match(L"我的布局 保存布局")?Profiles:
+                match(L"智能叠放 自动切换 stack 系统状态 CPU GPU 内存 电池 充电 电量 硬件 编辑桌面 编辑小组件 网格 调整位置 多城市天气")?Catalog:
+                match(L"特殊日期 事件 纪念日 生日")?Dates:
                 match(L"组件尺寸 1×1 1×2 横向 方形")?Sizes:General;
         }
         SetWindowTextW(search,L"");
@@ -365,7 +386,7 @@ void SettingsWindow::navigate(Page next,bool focus,bool record){
 }
 
 void SettingsWindow::showControls(){
-    const bool city=!app.desk.state.city.empty();
+    const bool city=!app.desk.state.cityAt(weatherPage()).empty();
     int slot=0;
     const bool filtering=GetWindowTextLengthW(search)>0;
     // Hiding children removes them from the native tab order as well.
@@ -389,7 +410,8 @@ void SettingsWindow::showControls(){
         const bool needsCity=id==widgets::ClearCity||id==widgets::UpdateWeather;
         const bool needsPins=id==Up||id==Down||id==Unpin;
         const auto pane=id>=DateGrid?Dates:id>=WidthChoice?Sizes:General;
-        const bool forPane=c.page!=Widgets||(id>=WidgetTab&&id<WidgetTab+3)||pane==widgetPane;
+        const bool forPane=c.page!=Widgets||isWidgetTab(id)||
+            (id==FinishEditing?libraryPane():pane==widgetPane);
         const bool dateAction=(id!=DateCancel||editingDate>=0)&&
             ((id!=DateEdit&&id!=DateRemove)||!app.desk.state.dates.empty());
         const bool visible=(c.page==All||c.page==page)&&(!needsCity||city)&&(!needsPins||app.count())&&
@@ -397,6 +419,12 @@ void SettingsWindow::showControls(){
         if(visible!=bool(GetWindowLongPtrW(c.hwnd,GWL_STYLE)&WS_VISIBLE))
             ShowWindow(c.hwnd,visible?SW_SHOWNA:SW_HIDE);
     }
+    if(page==Widgets&&libraryPane()){
+        // A weather update or page change can sync the panel even while
+        // Win+D has minimized it. Keep edits suspended until restoration.
+        if(!IsIconic(hwnd))
+            app.desk.embedEditor(hwnd,rect(contentX,94,contentW,490),dpi,widgetPane==Profiles);
+    }else if(app.desk.editing||app.desk.library.hwnd)app.desk.endEditing(false);
     ShowWindow(list,page==Apps?SW_SHOWNA:SW_HIDE);
     const bool dates=page==Widgets&&widgetPane==Dates;
     ShowWindow(dateTitle,dates?SW_SHOWNA:SW_HIDE);
@@ -564,14 +592,31 @@ void SettingsWindow::editPins(int cmd){
     if(cmd!=Unpin)SendMessageW(list,LB_SETCARETINDEX,cmd==Up?rows[0]-1:rows[n-1]+1,FALSE);
 }
 
+bool SettingsWindow::groupWide(int index)const{
+    const auto& state=app.desk.state;
+    return index<widgets::cardCount+int(state.extras.size())?state.wideAt(index):state.isWide(widgets::Kind(index));
+}
+
+int SettingsWindow::weatherPage()const{
+    // A profile's new active page may already be in the model while the
+    // optional HWNDs are still being rebuilt. The primary always exists.
+    const auto& desk=app.desk;
+    constexpr int primary=int(widgets::Kind::Weather);
+    const int index=desk.activeCard(primary);
+    return index>=0&&index<int(desk.cards.size())&&
+        index<widgets::cardCount+int(desk.state.extras.size())?index:primary;
+}
+
 void SettingsWindow::sync(){
     if(!ready)return;
     const auto& s=app.desk.state;
     const auto& cfg=app.config;
-    const auto& weather=app.desk.cards[3].view.weather;
-    const bool any=std::any_of(s.slots.begin(),s.slots.end(),[](const auto& v){return v.visible;});
+    const int weatherIndex=weatherPage();
+    const auto& weather=app.desk.cards[weatherIndex].view.weather;
+    const bool hasCity=!s.cityAt(weatherIndex).empty();
+    const bool any=s.anyVisible();
     caption(child(widgets::ToggleAll),any?L"全部隐藏":L"全部显示");
-    caption(child(widgets::ChooseCity),s.city.empty()?L"选择城市…":L"更换城市…");
+    caption(child(widgets::ChooseCity),hasCity?L"更换城市…":L"选择城市…");
     if(page!=Look)showControls();
     for(const auto& c:controls){
         const int id=GetDlgCtrlID(c.hwnd);
@@ -587,14 +632,14 @@ void SettingsWindow::sync(){
         if(id==Up||id==Down||id==Unpin)continue;
         if(c.page==Widgets){
             enabled=app.desk.awake;
-            if(id>=WidgetTab&&id<WidgetTab+3)checked=id==WidgetTab+int(widgetPane);
+            if(isWidgetTab(id))checked=id==WidgetTab+int(widgetPane);
             if(id>=WidthChoice&&id<WidthChoice+6)
-                checked=s.isWide(widgets::Kind(1+(id-WidthChoice)/2))==bool((id-WidthChoice)%2);
-            if(id==widgets::ClearCity)enabled&=!s.city.empty();
-            if(id==widgets::ChooseCity)enabled&=s.slots[3].visible;
-            if(id==widgets::UpdateWeather)enabled&=!s.city.empty()&&!weather.loading&&s.slots[3].visible;
+                checked=groupWide(widgetRows[1+(id-WidthChoice)/2].index)==bool((id-WidthChoice)%2);
+            if(id==widgets::ClearCity)enabled&=hasCity;
+            if(id==widgets::ChooseCity)enabled&=s.slot(weatherIndex).visible;
+            if(id==widgets::UpdateWeather)enabled&=hasCity&&!weather.loading&&s.slot(weatherIndex).visible;
             if(id==widgets::Show)enabled&=any;
-            if(id==widgets::MusicOptions)enabled&=s.slots[int(widgets::Kind::Music)].visible;
+            if(id==widgets::MusicOptions)enabled&=app.desk.visibleKind(widgets::Kind::Music);
             if(id==widgets::MusicOnline)checked=s.musicOnline;
             if(c.style==Style::Tint)checked=s.taskTint==id-widgets::TaskTint;
         }
@@ -603,10 +648,11 @@ void SettingsWindow::sync(){
         if(id==Top)checked=cfg.x==.5&&cfg.y==0;
         if(id==Left)checked=cfg.x==0&&cfg.y==.5;
         if(id==Right)checked=cfg.x==1&&cfg.y==.5;
-        if(id==Analog||id==Digital)checked=(id==Digital)==s.digital;
+        if(id==Analog||id==Digital)checked=(id==Digital)==app.desk.displayDigital();
         if(id==widgets::Lock)checked=s.locked;
+        if(id==widgets::ShowDevices)checked=app.desk.awake&&app.desk.cards.size()>5&&app.desk.shown(5);
         if(id>=widgets::Ink&&id<widgets::Ink+3)checked=id-widgets::Ink==s.inkMode;
-        for(int i=0;i<widgets::cardCount;++i)if(id==widgets::showCommand(i))checked=s.slots[i].visible;
+        for(int i=0;i<widgets::cardCount;++i)if(id==widgets::showCommand(i))checked=app.desk.shown(i);
         if(c.style==Style::Segment||c.style==Style::Switch||c.style==Style::Scheme||
            c.style==Style::Swatch||c.style==Style::Tint)
             SendMessageW(c.hwnd,BM_SETCHECK,checked?BST_CHECKED:BST_UNCHECKED,0);
@@ -621,7 +667,8 @@ void SettingsWindow::sync(){
 
 void SettingsWindow::command(int id){
     if(!ready||app.gesture||app.modal||app.desk.modal)return;
-    if(id>=WidgetTab&&id<WidgetTab+3){
+    if(id==FinishEditing){leaveLibrary();return;}
+    if(isWidgetTab(id)){
         confirmDelete=false;
         widgetPane=WidgetPane(id-WidgetTab);
         hovered=nullptr;
@@ -630,7 +677,7 @@ void SettingsWindow::command(int id){
         return;
     }
     if(id>=WidthChoice&&id<WidthChoice+6){
-        app.desk.setWide(widgets::Kind(1+(id-WidthChoice)/2),(id-WidthChoice)%2!=0);
+        app.desk.setWide(widgets::Kind(widgetRows[1+(id-WidthChoice)/2].index),(id-WidthChoice)%2!=0);
         sync();return;
     }
     if(id>=DateGrid&&id<=DateEdit){dateCommand(id);return;}
@@ -677,7 +724,14 @@ void SettingsWindow::command(int id){
     else if(id==Reveal)app.reveal();
     else if(id==AddFile||id==AddShell)app.choose(id==AddShell,hwnd);
     else if(id==Up||id==Down||id==Unpin)editPins(id);
-    else if(id==ThisMonth)app.desk.cards[1].activate(widgets::Today);
+    else if(id==widgets::EditDesktop){
+        focusLibrary();
+        return;
+    }
+    else if(id==ThisMonth){
+        if(app.desk.activeCard(1)!=1)app.desk.cycleStack(1,1);
+        app.desk.cards[1].activate(widgets::Today);
+    }
     else if(id>=TaskTint && id<TaskTint+taskTintCount){
         if(app.desk.state.taskTint==id-TaskTint)return;
         app.desk.state.taskTint=id-TaskTint;
@@ -686,12 +740,14 @@ void SettingsWindow::command(int id){
         return;
     }
     else if(id==Analog||id==Digital){
-        if(app.desk.state.digital!=(id==Digital))app.desk.settingsCommand(ToggleDisplay,hwnd);
+        if(app.desk.displayDigital()!=(id==Digital))app.desk.settingsCommand(ToggleDisplay,hwnd);
     }else app.desk.settingsCommand(id,hwnd);
     sync();
 }
 
 bool SettingsWindow::translate(MSG& msg){
+    auto embedded=app.desk.library.hwnd;
+    if(embedded&&(msg.hwnd==embedded||IsChild(embedded,msg.hwnd)))return false;
     if(!ready||msg.message<WM_KEYFIRST||msg.message>WM_KEYLAST||
        (msg.hwnd!=hwnd&&!IsChild(hwnd,msg.hwnd)))return false;
     if(msg.message==WM_KEYDOWN){
@@ -797,7 +853,18 @@ LRESULT SettingsWindow::handle(UINT msg,WPARAM wp,LPARAM lp){
             if(GetCapture()==child(ClockPreview))ReleaseCapture();
         }
         break;
-    case WM_SIZE:case WM_TIMECHANGE:
+    case WM_SIZE:
+        if(ready&&page==Widgets&&libraryPane()){
+            if(wp==SIZE_MINIMIZED){
+                // Keep the native child and its unsaved layout name alive.
+                if(app.desk.editing)app.desk.endEditing(false,true);
+            }else if(!IsIconic(hwnd)&&!app.desk.editing){
+                showControls();
+                app.desk.library.refresh();
+            }
+        }
+        [[fallthrough]];
+    case WM_TIMECHANGE:
         if(ready){scheduleClock();InvalidateRect(child(ClockPreview),nullptr,FALSE);}
         break;
     case WM_CLOSE:close();return 0;
@@ -811,6 +878,7 @@ LRESULT SettingsWindow::handle(UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_DESTROY:
+        if(app.desk.editing||app.desk.library.hwnd)app.desk.endEditing(false);
         if(slide.hwnd==child(Material))app.setGlassPercent(app.config.glassPercent(),false);
         ready=false;
         drag={};clockDown=false;slide={};toggle={};
@@ -833,6 +901,7 @@ LRESULT SettingsWindow::handle(UINT msg,WPARAM wp,LPARAM lp){
     case WM_DPICHANGED:if(ready)arrange(reinterpret_cast<RECT*>(lp));return 0;
     case WM_DISPLAYCHANGE:if(ready)arrange();return 0;
     case WM_ERASEBKGND:return 1;
+    case WM_PRINTCLIENT:if(ready)draw(HDC(wp));return 0;
     case WM_PAINT:{
         PAINTSTRUCT ps{};auto dc=BeginPaint(hwnd,&ps);
         if(ready)draw(dc);

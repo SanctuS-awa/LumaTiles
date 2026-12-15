@@ -13,26 +13,25 @@ void SettingsWindow::drawWidgetPane(HDC out){
         RECT r=rect(x,y,w,1);r.bottom=r.top+1;fill(out,r,c.line);
     };
     if(widgetPane==Sizes){
-        text(250,72,245,30,L"每个小组件的尺寸",heading,c.ink);
+        text(250,72,245,30,L"组件尺寸",heading,c.ink);
         card(contentX,contentW,380);
-        constexpr PCWSTR icons[]={L"\uE823",L"\uE787",L"\uE9D5",L"\uE706",L"\uE8D6"};
-        constexpr COLORREF hues[]={RGB(69,75,89),RGB(241,73,77),RGB(239,145,34),RGB(26,151,237),RGB(232,51,88)};
         constexpr PCWSTR descriptions[][2]={{L"表盘或数字时钟",nullptr},
-            {L"月历与日期标记",L"月历与特殊日期列表"},
-            {L"紧凑清单",L"为较长的事项留出空间"},
+            {L"紧凑月历与清单",L"可显示特殊日期列表与较长的事项"},
             {L"当前天气与高低温",L"当前天气与六小时预报"},
+            {L"当前用量与电量",L"资源用量趋势与电池状态"},
             {nullptr,L"封面、歌词和播放控制"}};
-        for(int i=0;i<widgets::cardCount;++i){
+        for(int i=0;i<int(std::size(widgetRows));++i){
+            const auto& item=widgetRows[i];
             const int mid=143+i*76;
             if(i)divider(311,mid-38,477);
-            const bool wide=state.isWide(widgets::Kind(i));
-            badge(out,rect(269,mid-15,30,30),hues[i],icons[i],glyph,contrast);
-            text(314,mid-23,230,25,widgets::labels[i],heading,c.ink);
+            const bool wide=groupWide(item.index);
+            badge(out,rect(269,mid-15,30,30),item.hue,item.icon,glyph,contrast);
+            text(314,mid-23,230,25,item.title,heading,c.ink);
             text(314,mid,235,22,descriptions[i][wide],captionFont,c.muted);
             if(i==0||i==4)
                 text(565,mid-14,216,28,wide?L"固定为 1 × 2":L"固定为 1 × 1",body,c.muted,DT_RIGHT);
         }
-        text(251,495,550,27,L"1 × 1 占一格，1 × 2 横向占两格。要同时放大或缩小所有组件，请到「常规」调整整体缩放。",captionFont,c.muted);
+        text(251,495,550,27,L"同组的所有页面使用相同尺寸。要一起放大或缩小桌面组件，请到「常规」调整整体缩放。",captionFont,c.muted);
         return;
     }
     text(250,72,260,30,editingDate<0?L"标记日期":L"编辑日期",heading,c.ink);

@@ -22,6 +22,7 @@ private:
     int64_t sessionOffset=0;
     bool started=false,loaded=false;
     bool covered=false;
+    unsigned visibleMask=0;
     ULONGLONG nextVisibility=0;
     void request(App&);
     void options(App&, HWND owner);

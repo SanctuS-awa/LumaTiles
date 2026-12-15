@@ -22,8 +22,17 @@ struct Frame {
     float tw,th,adaptive,view;
     float scene,fallback,lift,contact;
     float continuousCorner=0,highContrast=0,spare1=0,spare2=0;
+    // Drag and contact geometry in short sides of the glass, not pixels.
+    float dragX=0,dragY=0,joinX=0,joinY=0;
+    float joinCentre=0,joinHalf=0,joinReach=0,joinAmount=0;
+    float rainTime=0,rainAmount=0,rainSeed=0,rainPad=0;
+    float weatherKind=0,weatherStrength=0,weatherDay=1,weatherPad=0;
+    // Short, fading segments of the pointer's path in local glass units.
+    // Fixed capacity keeps the swap chain free of per-frame allocations.
+    std::array<std::array<float,4>,12> wipes{};
+    std::array<float,12> wipeWeights{};
 };
-static_assert(sizeof(Frame)==9*16);
+static_assert(sizeof(Frame)==28*16);
 struct Timing { unsigned frame; double gpuMs; };
 class Renderer {
 public:

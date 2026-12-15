@@ -17,7 +17,8 @@ struct Pose {
         auto m=s.mat;
         float pressure=std::clamp(motion.force.x*s.pressure,0.f,1.f);
         float zoom=zoomAt(pressure);
-        float angle=(m.lightAngle+12.f*motion.light.x*std::clamp(dx/(shape.width*scale*.5f),-1.f,1.f))*.01745329252f;
+        // The key light belongs to the room. The pointer only deforms the surface.
+        const float angle=m.lightAngle*.01745329252f;
         float tw=float(std::max(1L,source.right-source.left)),th=float(std::max(1L,source.bottom-source.top));
         float spread=s.dispersion ? std::max(0.f,std::min({m.dispersion,m.ior-1,2-m.ior})):0.f;
         return {float(w),float(h),x,y,shape.width*zoom,shape.height*zoom,shape.radius*zoom,pressure,

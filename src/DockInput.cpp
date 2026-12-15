@@ -43,10 +43,6 @@ void App::move(POINT p){
         if(inside){
             TRACKMOUSEEVENT track{sizeof(track),TME_LEAVE,window,0};
             TrackMouseEvent(&track);
-            if(pose.dx!=p.x-pose.x||pose.dy!=p.y-pose.y){
-                pose.dx=p.x-pose.x;pose.dy=p.y-pose.y;
-                dirty=true;
-            }
         }
         if(hover!=inside||hot!=i){hover=inside;hot=i;dirty=true;}
         return;
@@ -220,6 +216,7 @@ LRESULT App::handle(UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
     case WallpaperFeed::ready:acceptFrame();return 0;
     case WM_COMMAND:
+        if(!lp&&wp==widgets::EditDesktop){showSettings();panel.focusLibrary();return 0;}
         if(!lp && wp==widgets::OpenMaterial){showSettings();panel.focusMaterial();return 0;}
         if(!lp && wp==100){showSettings();return 0;}
         if(!modal && !gesture && !blocked()){

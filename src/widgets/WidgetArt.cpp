@@ -39,6 +39,7 @@ struct Resources {
     ComPtr<ID2D1Factory1> factory;
     ComPtr<IDWriteFactory> write;
     std::array<ComPtr<ID2D1PathGeometry>,3> weatherPaths;
+    std::array<ComPtr<ID2D1RoundedRectangleGeometry>,2> stackMasks;
     using Style = std::tuple<Font,float,bool>;
     std::map<Style,ComPtr<IDWriteTextFormat>> formats;
     // Only static labels and short numeric runs are cached. User content never
@@ -174,6 +175,11 @@ struct Art {
     void tasks(const State& state);
     void weather();
     void music();
+    void gauge(Point center,float radius,float width,int percent,ColorF tint);
+    void systemStatus();
+    void battery();
+    void contents(const State& state);
+    void pageDots(const StackVisual& stack,float width,float visibility);
 };
 
 std::wstring pairDigits(unsigned n){
@@ -182,6 +188,7 @@ std::wstring pairDigits(unsigned n){
 
 #include "WeatherArt.inl"
 #include "MusicArt.inl"
+#include "TelemetryArt.inl"
 
 void Art::clock(bool digital){
     const auto& now=v.now;
@@ -231,11 +238,43 @@ void Art::clock(bool digital){
 #include "CalendarArt.inl"
 
 #include "TaskArt.inl"
+
+void Art::contents(const State& state){
+    switch(v.kind){
+    case Kind::Clock:    clock(v.digital); break;
+    case Kind::Calendar: calendar(state); break;
+    case Kind::Tasks:    tasks(state); break;
+    case Kind::Weather:  weather(); break;
+    case Kind::Music:    music(); break;
+    case Kind::System:   systemStatus(); break;
+    case Kind::Battery:  battery(); break;
+    }
+}
+
+void Art::pageDots(const StackVisual& stack,float width,float visibility){
+    if(stack.count<2||visibility<=0)return;
+    // Keep the margin clear of the analogue dial and the calendar's last
+    // column. Smaller end dots indicate more cities beyond this window.
+    const int shown=std::min(stack.count,7);
+    const int first=std::clamp(stack.page-shown/2,0,stack.count-shown);
+    for(int i=0;i<shown;++i){
+        const bool selected=first+i==stack.page;
+        const bool more=(i==0&&first>0)||(i==shown-1&&first+shown<stack.count);
+        const Point p{width-6.f,side*.5f+(i-(shown-1)*.5f)*8.f};
+        const float r=selected?2.1f:more?1.05f:1.55f;
+        disk(p,r+.65f,alpha(opposite,(v.contrast?1.f:.35f)*visibility));
+        if(v.contrast&&!selected)
+            dc->DrawEllipse(D2D1::Ellipse(p,r,r),brush(alpha(ink,visibility)),1.f);
+        else disk(p,r,alpha(ink,(selected?1.f:.56f)*visibility));
+    }
+}
+
 } // namespace
 
 int hit(const State& state,const View& v,float x,float y){
     if(x<0 || y<0 || y>=side || x>=(v.wideCard ? wide : side)) return None;
     if(v.kind==Kind::Music) return musicHit(v.music.track,x,y);
+    if(v.kind==Kind::System||v.kind==Kind::Battery) return None;
     if(v.kind==Kind::Weather) return WeatherCity;
     if(v.kind==Kind::Clock) return ToggleClock;
     if(v.kind==Kind::Calendar){
@@ -259,22 +298,67 @@ int hit(const State& state,const View& v,float x,float y){
 }
 
 void paint(luma::Renderer& renderer,const State& state,const View& view,
-           float scale,float cx,float cy){
+           float scale,float cx,float cy,const StackVisual& stack){
     thread_local Resources resources;
     auto* dc=renderer.foreground(resources.factory.Get());
     Art art(resources,dc,view);
     D2D1_MATRIX_3X2_F previous;
     dc->GetTransform(&previous);
     const float w=view.wideCard ? float(wide) : float(side);
+    const D2D1::Matrix3x2F base(scale,0,0,scale,cx-w*.5f*scale,cy-side*.5f*scale);
     dc->BeginDraw();
-    dc->SetTransform(D2D1::Matrix3x2F(scale,0,0,scale,cx-w*.5f*scale,cy-side*.5f*scale));
+    dc->SetTransform(base);
     try {
-        switch(view.kind){
-        case Kind::Clock:    art.clock(state.digital); break;
-        case Kind::Calendar: art.calendar(state); break;
-        case Kind::Tasks:    art.tasks(state); break;
-        case Kind::Weather:  art.weather(); break;
-        case Kind::Music:    art.music(); break;
+        const bool sliding=stack.previous&&stack.progress<1;
+        if(!sliding)art.contents(state);
+        else{
+            // Push the fixed mask before moving the content. The underlying
+            // refracted glass, pager and edit controls never ride the slide.
+            const auto bounds=RectF(3,3,w-3,side-3);
+            auto& mask=resources.stackMasks[view.wideCard?1:0];
+            if(!mask)check(resources.factory->CreateRoundedRectangleGeometry(
+                RoundedRect(bounds,24,24),&mask));
+            auto layer=[&](Art& page,float offset,float zoom,float opacity){
+                if(opacity<=0)return;
+                const D2D1_LAYER_PARAMETERS1 params{bounds,mask.Get(),D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    D2D1::Matrix3x2F::Identity(),opacity,nullptr,D2D1_LAYER_OPTIONS1_NONE};
+                dc->PushLayer(&params,nullptr);
+                dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom,zoom,Point2F(w*.5f,side*.5f))*
+                                 D2D1::Matrix3x2F::Translation(0,offset)*base);
+                try{page.contents(state);}
+                catch(...){dc->PopLayer();throw;}
+                dc->SetTransform(base);
+                dc->PopLayer();
+            };
+            {
+                Art outgoing(resources,dc,*stack.previous);
+                const float t=std::clamp(stack.progress,0.f,1.f);
+                const float p=t*t*(3-2*t),q=1-p;
+                const float travel=stack.direction<0?-float(side):float(side);
+                // The old page recedes slightly, travelling a shorter distance
+                // than the nearer page. Fade each page as one composited unit.
+                layer(outgoing,-travel*.94f*p,1-.1f*p,1-p*p);
+                layer(art,travel*q,1-.035f*q,1-q*q);
+            }
+        }
+        art.pageDots(stack,w,std::clamp(stack.hover,0.f,1.f));
+        if(view.editing){
+            // Use the swap chain's transparent margin for edit controls.
+            // Nothing is composited over the actual widget contents.
+            const ColorF face(view.contrast?art.opposite:ColorF(0xf7f8fc,.98f));
+            const ColorF ink(view.contrast?art.ink:ColorF(0x1c2331));
+            auto badge=[&](float x,float y,float span){
+                auto r=RoundedRect(RectF(x-span,y-10,x+span,y+10),10,10);
+                dc->FillRoundedRectangle(r,art.brush(face));
+                dc->DrawRoundedRectangle(r,art.brush(alpha(ink,.20f)),.8f);
+            };
+            badge(6,6,10);
+            art.stroke({2,6},{10,6},1.9f,ink);
+            if(view.kind!=Kind::Clock&&view.kind!=Kind::Music){
+                const float x=w-19, y=side-3;
+                badge(x,y,21);
+                art.label(view.wideCard?L"1×1":L"1×2",Font::Numeral,12,x,y,39,ink,false,true);
+            }
         }
     } catch(...){
         dc->SetTransform(previous);

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwctype>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -18,11 +19,16 @@ constexpr uint32_t legacyVersion = 0x01574d4c; // LMW + version 1, three cards
 constexpr uint32_t weatherVersion = 0x02574d4c; // LMW + version 2, four cards and location
 constexpr uint32_t musicVersion = 0x03574d4c;   // LMW + version 3, music card and online matching
 constexpr uint32_t tintVersion = 0x04574d4c;    // LMW + version 4, reminder tint
-constexpr uint32_t fileVersion = 0x05574d4c;    // LMW + version 5, card widths and special dates
+constexpr uint32_t dateVersion = 0x05574d4c;    // LMW + version 5, card widths and special dates
+constexpr uint32_t layoutVersion = 0x06574d4c;  // LMW + version 6, instances and named layouts
+constexpr uint32_t telemetryVersion = 0x07574d4c; // LMW + version 7, system and battery instances
+constexpr uint32_t stackVersion = 0x08574d4c; // LMW + version 8, ordered groups per layout
 constexpr Kind adjustable[] = {Kind::Calendar,Kind::Tasks,Kind::Weather};
 constexpr size_t musicSlot = static_cast<size_t>(Kind::Music);
 static_assert(musicSlot == 4 && std::tuple_size_v<decltype(State::slots)> == musicSlot + 1);
-constexpr DWORD maxBytes = 64 * 1024;
+// A full layout stores up to maxCards monitor names (256 UTF-16 units each)
+// alongside locations. Bound the active layout plus 12 saved copies.
+constexpr DWORD maxBytes = 256 * 1024;
 using Bytes = std::vector<BYTE>;
 
 std::wstring_view trimmed(std::wstring_view raw) {
@@ -37,22 +43,56 @@ bool validLine(std::wstring_view s, size_t limit) {
     return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), int(s.size()),
                                nullptr, 0, nullptr, nullptr) > 0;
 }
-bool valid(const State& s) {
+bool validSlot(const Slot& place) {
+    return place.x >= 0 && place.x <= 1 && place.y >= 0 && place.y <= 1 &&
+           (place.monitor.empty() || validLine(place.monitor, maxMonitor));
+}
+bool validLocation(const auto& s) {
+    return (s.city.empty() || (validLine(s.city, maxCity) && !trimmed(s.city).empty())) &&
+           s.latitude >= -90 && s.latitude <= 90 && s.longitude >= -180 && s.longitude <= 180;
+}
+bool validStacks(const State& s) {
+    if (s.stacks.size() > maxCards/2) return false;
+    std::array<bool,maxCards> assigned{};
+    for (const auto& group : s.stacks) {
+        if (!acceptsStack(s,group.members) || group.active < 0 ||
+            group.active >= int(group.members.size())) return false;
+        for (int i : group.members) {
+            if (assigned[i] || (i != group.members[group.active] && s.slot(i).visible)) return false;
+            assigned[i] = true;
+        }
+    }
+    return true;
+}
+bool validStacks(const Profile& p) {
+    if (p.stacks.empty()) return true;
+    State layout;
+    layout.apply(p);
+    return validStacks(layout);
+}
+bool validLayout(const auto& s) {
     if (s.zoom < minZoom || s.zoom > maxZoom) return false;
+    if (s.doubleWidth[int(Kind::Clock)] || !s.doubleWidth[int(Kind::Music)]) return false;
+    if (!validLocation(s) || s.extras.size() > maxCards-cardCount) return false;
+    for (const auto& place : s.slots) if (!validSlot(place)) return false;
+    for (const auto& item : s.extras) {
+        if (int(item.kind) < 0 || int(item.kind) >= kindCount) return false;
+        if ((item.kind == Kind::Clock && item.wideCard) ||
+            (item.kind == Kind::Music && !item.wideCard)) return false;
+        if (!validSlot(item.slot) || !validLocation(item)) return false;
+    }
+    return validStacks(s);
+}
+bool valid(const State& s) {
+    if (!validLayout(s) || s.profiles.size() > maxProfiles) return false;
+    for (const auto& p : s.profiles)
+        if (!validLine(p.name, maxProfileName) || trimmed(p.name).empty() || !validLayout(p)) return false;
     if (s.inkMode < 0 || s.inkMode > 2 || s.tasks.size() > maxTasks) return false;
     if (s.taskTint < 0 || s.taskTint >= taskTintCount) return false;
-    if (s.doubleWidth[int(Kind::Clock)] || !s.doubleWidth[int(Kind::Music)]) return false;
     if (s.dates.size() > maxDates) return false;
     for (const auto& date : s.dates)
         if (!validDate(date.year,date.month,date.day) || !validLine(date.title,maxDateTitle) ||
             trimmed(date.title).empty()) return false;
-    if (!s.city.empty() && (!validLine(s.city, maxCity) || trimmed(s.city).empty())) return false;
-    if (!(s.latitude >= -90 && s.latitude <= 90 &&
-          s.longitude >= -180 && s.longitude <= 180)) return false;
-    for (const auto& place : s.slots) {
-        if (!(place.x >= 0 && place.x <= 1 && place.y >= 0 && place.y <= 1)) return false;
-        if (!place.monitor.empty() && !validLine(place.monitor, maxMonitor)) return false;
-    }
     for (const auto& task : s.tasks)
         if (!validLine(task.text, maxChars) || trimmed(task.text).empty()) return false;
     return true;
@@ -76,25 +116,49 @@ Bytes encode(const State& s) {
         auto p = reinterpret_cast<const BYTE*>(v.data());
         result.insert(result.end(), p, p + sizeof(wchar_t) * v.size());
     };
-    // Keep v2-v4 readable by previous releases whenever no fields would be lost.
+    auto writeSlot = [&](const Slot& slot) {
+        put(uint8_t(slot.visible)); put(uint8_t(slot.placed));
+        text(slot.monitor); put(slot.x); put(slot.y);
+    };
+    auto location = [&](const auto& v) {
+        text(v.city); put(v.latitude); put(v.longitude);
+    };
+    auto extras = [&](const std::vector<Extra>& items) {
+        put(uint8_t(items.size()));
+        for (const auto& item : items) {
+            put(uint8_t(item.kind)); writeSlot(item.slot);
+            put(uint8_t(item.wideCard)); put(uint8_t(item.digital));
+            location(item);
+        }
+    };
+    // V7 extends only the instance kind range. A saved profile may still
+    // reference the newer widgets after they leave the current desktop.
+    auto hasTelemetry = [](const auto& layout) {
+        return std::any_of(layout.extras.begin(), layout.extras.end(), [](const Extra& item) {
+            return item.kind == Kind::System || item.kind == Kind::Battery;
+        });
+    };
+    const bool saveTelemetry = hasTelemetry(s) || std::any_of(s.profiles.begin(), s.profiles.end(), hasTelemetry);
+    const bool saveStacks = !s.stacks.empty() || std::any_of(s.profiles.begin(), s.profiles.end(),
+        [](const Profile& p){return !p.stacks.empty();});
+    // Keep v2-v7 readable by previous releases whenever no fields would be lost.
     const auto& music = s.slots[musicSlot];
     const bool anyVisible = std::any_of(s.slots.begin(), s.slots.begin() + musicSlot,
                                         [](const Slot& slot){return slot.visible;});
-    const bool saveDatesAndWidths = s.doubleWidth != defaultWidths || !s.dates.empty();
+    const bool saveLayouts = saveStacks || !s.extras.empty() || !s.profiles.empty();
+    const bool saveDatesAndWidths = saveLayouts || s.doubleWidth != defaultWidths || !s.dates.empty();
     const bool saveTint = saveDatesAndWidths || s.taskTint != 0;
     const bool saveMusic = saveTint || s.musicOnline || music.visible != anyVisible || music.placed ||
                            !music.monitor.empty() || music.x != 0 || music.y != 0;
-    put(saveDatesAndWidths ? fileVersion : saveTint ? tintVersion : saveMusic ? musicVersion : weatherVersion);
+    put(saveStacks ? stackVersion : saveTelemetry ? telemetryVersion :
+        saveLayouts ? layoutVersion : saveDatesAndWidths ? dateVersion :
+        saveTint ? tintVersion : saveMusic ? musicVersion : weatherVersion);
     put(uint8_t(s.zoom)); put(uint8_t(s.inkMode));
     put(uint8_t(s.digital)); put(uint8_t(s.locked));
-    for (size_t i = 0; i < (saveMusic ? s.slots.size() : musicSlot); ++i) {
-        const auto& slot = s.slots[i];
-        put(uint8_t(slot.visible)); put(uint8_t(slot.placed));
-        text(slot.monitor); put(slot.x); put(slot.y);
-    }
+    for (size_t i = 0; i < (saveMusic ? s.slots.size() : musicSlot); ++i) writeSlot(s.slots[i]);
     put(uint16_t(s.tasks.size()));
     for (const auto& t : s.tasks) { put(uint8_t(t.done)); text(t.text); }
-    text(s.city); put(s.latitude); put(s.longitude);
+    location(s);
     if (saveMusic) put(uint8_t(s.musicOnline));
     if (saveTint) put(uint8_t(s.taskTint));
     if (saveDatesAndWidths) {
@@ -105,12 +169,39 @@ Bytes encode(const State& s) {
             text(date.title);
         }
     }
+    if (saveLayouts) {
+        extras(s.extras);
+        put(uint8_t(s.profiles.size()));
+        for (const auto& p : s.profiles) {
+            text(p.name);
+            put(uint8_t(p.zoom)); put(uint8_t(p.digital)); put(uint8_t(p.locked));
+            for (const auto& slot : p.slots) writeSlot(slot);
+            for (Kind kind : adjustable) put(uint8_t(p.doubleWidth[int(kind)]));
+            location(p);
+            extras(p.extras);
+        }
+    }
+    if (saveStacks) {
+        auto stacks = [&](const auto& layout) {
+            put(uint8_t(layout.stacks.size()));
+            for (const auto& group : layout.stacks) {
+                put(uint8_t(group.members.size()));
+                put(uint8_t(group.active)); put(uint8_t(group.automatic));
+                for (int i : group.members) put(uint8_t(i));
+            }
+        };
+        stacks(s);
+        for (const auto& p : s.profiles) stacks(p);
+    }
     put(checksum(result));
     return result;
 }
 bool decode(std::span<const BYTE> bytes, State& state) {
     if (bytes.size() < sizeof(uint32_t)) return false;
-    const auto expected = checksum(bytes.first(bytes.size() - sizeof(uint32_t)));
+    uint32_t hash;
+    std::memcpy(&hash, bytes.last(sizeof hash).data(), sizeof hash);
+    bytes = bytes.first(bytes.size() - sizeof hash);
+    if (hash != checksum(bytes)) return false;
     auto read = [&](void* dst, size_t size) {
         if (size > bytes.size()) return false;
         std::memcpy(dst, bytes.data(), size);
@@ -130,27 +221,44 @@ bool decode(std::span<const BYTE> bytes, State& state) {
         v.resize(n);
         return read(v.data(), n * sizeof(wchar_t));
     };
+    auto readSlot = [&](Slot& slot) {
+        return flag(slot.visible) && flag(slot.placed) && text(slot.monitor, maxMonitor) &&
+               get(slot.x) && get(slot.y);
+    };
+    auto location = [&](auto& v) {
+        return text(v.city, maxCity) && get(v.latitude) && get(v.longitude);
+    };
+    uint32_t version{};
+    auto extras = [&](std::vector<Extra>& items) {
+        const int limit = version == layoutVersion ? cardCount : kindCount;
+        uint8_t n;
+        if (!get(n) || n > maxCards-cardCount) return false;
+        items.resize(n);
+        for (auto& item : items) {
+            uint8_t kind;
+            if (!get(kind) || kind >= limit || !readSlot(item.slot) ||
+                !flag(item.wideCard) || !flag(item.digital) || !location(item)) return false;
+            item.kind = Kind(kind);
+        }
+        return true;
+    };
     State s;
-    uint32_t version, hash;
     uint8_t zoom, inkMode;
     uint16_t count;
-    if (!get(version) || (version != fileVersion && version != tintVersion && version != musicVersion &&
+    if (!get(version) || (version != stackVersion && version != telemetryVersion &&
+                         version != layoutVersion && version != dateVersion &&
+                         version != tintVersion && version != musicVersion &&
                          version != weatherVersion && version != legacyVersion)
         || !get(zoom) || !get(inkMode)
         || !flag(s.digital) || !flag(s.locked)) return false;
     s.zoom = zoom; s.inkMode = inkMode;
     const size_t slots = version == legacyVersion ? 3 : version == weatherVersion ? 4 : s.slots.size();
-    for (size_t i = 0; i < slots; ++i) {
-        auto& slot = s.slots[i];
-        if (!flag(slot.visible) || !flag(slot.placed) || !text(slot.monitor, maxMonitor)
-            || !get(slot.x) || !get(slot.y)) return false;
-    }
+    for (size_t i = 0; i < slots; ++i) if (!readSlot(s.slots[i])) return false;
     if (!get(count) || count > maxTasks) return false;
     s.tasks.resize(count);
     for (auto& task : s.tasks)
         if (!flag(task.done) || !text(task.text, maxChars)) return false;
-    if (version != legacyVersion &&
-        (!text(s.city, maxCity) || !get(s.latitude) || !get(s.longitude))) return false;
+    if (version != legacyVersion && !location(s)) return false;
     if (version >= musicVersion) {
         if (!flag(s.musicOnline)) return false;
         if (version >= tintVersion) {
@@ -158,7 +266,7 @@ bool decode(std::span<const BYTE> bytes, State& state) {
             if (!get(value)) return false;
             s.taskTint = value;
         }
-        if (version >= fileVersion) {
+        if (version >= dateVersion) {
             for (Kind kind : adjustable) if (!flag(s.doubleWidth[int(kind)])) return false;
             if (!get(count) || count > maxDates) return false;
             s.dates.resize(count);
@@ -176,23 +284,59 @@ bool decode(std::span<const BYTE> bytes, State& state) {
         for (size_t i = slots; i < s.slots.size(); ++i) s.slots[i].visible = anyVisible;
         s.musicOnline = false;
     }
-    if (!get(hash) || !bytes.empty() || hash != expected || !valid(s)) return false;
+    if (version >= layoutVersion) {
+        uint8_t n;
+        if (!extras(s.extras) || !get(n) || n > maxProfiles) return false;
+        s.profiles.resize(n);
+        for (auto& p : s.profiles) {
+            if (!text(p.name,maxProfileName) || !get(zoom) || !flag(p.digital) || !flag(p.locked)) return false;
+            p.zoom = zoom;
+            for (auto& slot : p.slots) if (!readSlot(slot)) return false;
+            for (Kind kind : adjustable) if (!flag(p.doubleWidth[int(kind)])) return false;
+            if (!location(p) || !extras(p.extras)) return false;
+        }
+    }
+    if (version >= stackVersion) {
+        auto stacks = [&](auto& layout) {
+            uint8_t n;
+            if (!get(n) || n > maxCards/2) return false;
+            layout.stacks.resize(n);
+            int remaining = cardCount + int(layout.extras.size());
+            for (auto& group : layout.stacks) {
+                uint8_t pages, active;
+                if (!get(pages) || pages < 2 || pages > remaining ||
+                    !get(active) || active >= pages || !flag(group.automatic)) return false;
+                remaining -= pages;
+                group.active = active;
+                group.members.resize(pages);
+                for (int& i : group.members) {
+                    uint8_t member;
+                    if (!get(member)) return false;
+                    i = member;
+                }
+            }
+            return true;
+        };
+        if (!stacks(s)) return false;
+        for (auto& p : s.profiles) if (!stacks(p)) return false;
+    }
+    if (!bytes.empty() || !valid(s)) return false;
     state = std::move(s);
     return true;
 }
 
 bool readState(const fs::path& src, State& state, Bytes* original = nullptr) {
-    std::array<BYTE, maxBytes> bytes;
+    auto bytes = std::make_unique_for_overwrite<BYTE[]>(maxBytes);
     HANDLE file = CreateFileW(src.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     DWORD count = 0;
     bool ok = GetFileSizeEx(file, &size) && size.QuadPart > 0 && size.QuadPart <= maxBytes
-        && ReadFile(file, bytes.data(), size.LowPart, &count, nullptr) && count == size.LowPart;
+        && ReadFile(file, bytes.get(), size.LowPart, &count, nullptr) && count == size.LowPart;
     CloseHandle(file);
-    if (!ok || !decode(std::span(bytes.data(), count), state)) return false;
-    if (original) original->assign(bytes.data(), bytes.data() + count);
+    if (!ok || !decode(std::span(bytes.get(), count), state)) return false;
+    if (original) original->assign(bytes.get(), bytes.get() + count);
     return true;
 }
 bool commit(const fs::path& dest, const Bytes& bytes) {
@@ -206,8 +350,19 @@ bool commit(const fs::path& dest, const Bytes& bytes) {
     bool ok = WriteFile(file, bytes.data(), DWORD(bytes.size()), &count, nullptr)
               && count == bytes.size() && FlushFileBuffers(file);
     CloseHandle(file);
-    if (ok && MoveFileExW(tmp.c_str(), dest.c_str(),
-                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    // A short-lived file reader can deny replacement even after the
+    // temporary file is flushed. Retry just the rename, keeping the old
+    // file intact. No delay on the common path or on unrelated failures.
+    if (ok) {
+        for (DWORD delay = 2; ; delay *= 2) {
+            if (MoveFileExW(tmp.c_str(), dest.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+            const DWORD error = GetLastError();
+            if (delay > 16 || (error != ERROR_SHARING_VIOLATION &&
+                               error != ERROR_LOCK_VIOLATION && error != ERROR_ACCESS_DENIED)) break;
+            Sleep(delay);
+        }
+    }
     DeleteFileW(tmp.c_str());
     return false;
 }
@@ -305,6 +460,8 @@ bool loadState(const fs::path& dir, State& state) {
 }
 bool saveState(const fs::path& dir, const State& state) {
     if (dir.empty() || !valid(state)) return false;
+    auto payload = encode(state);
+    if (payload.size() > maxBytes) return false;
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (ec) return false;
@@ -314,7 +471,6 @@ bool saveState(const fs::path& dir, const State& state) {
     Bytes original;
     bool previous = readState(dir / primary, old, &original);
     if (previous && !commit(dir / recovery, original)) return false;
-    auto payload = encode(state);
     if (!commit(dir / primary, payload)) return false;
     if (!previous && !readState(dir / recovery, old)) commit(dir / recovery, payload);
     return true;

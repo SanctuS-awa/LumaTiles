@@ -227,7 +227,9 @@ std::vector<uint32_t> Renderer::labPixels(){
 }
 void Renderer::localScene(Frame frame,Shape shape,const std::vector<uint32_t>& bgra,
                           std::vector<uint32_t>& out){
-    if(chain || !output || frame.scene!=1.f || frame.fallback!=0.f ||
+    // The offscreen fixture can exercise the solid fallback as well as a
+    // supplied pattern. It can never read a desktop swap chain.
+    if(chain || !output || frame.scene!=1.f || (frame.fallback!=0.f&&frame.fallback!=1.f) ||
        frame.width!=float(w) || frame.height!=float(h) || bgra.size()!=size_t(w)*h)
         throw std::invalid_argument("Invalid local glass scene");
     if(!patternView){

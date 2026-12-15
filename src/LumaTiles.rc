@@ -6,8 +6,8 @@ LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
 LANGUAGE LANG_CHINESE, SUBLANG_CHINESE_SIMPLIFIED
 1 VERSIONINFO
-    FILEVERSION 0,1,0,0
-    PRODUCTVERSION 0,1,0,0
+    FILEVERSION 0,1,3,0
+    PRODUCTVERSION 0,1,3,0
     FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 #ifdef _DEBUG
     FILEFLAGS VS_FF_DEBUG
@@ -23,11 +23,11 @@ BEGIN
         BLOCK "080404B0"
         BEGIN
             VALUE "FileDescription", "LumaTiles · 液态玻璃桌面小组件"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.1.3.0"
             VALUE "InternalName", "LumaTiles"
             VALUE "OriginalFilename", "LumaTiles.exe"
             VALUE "ProductName", "LumaTiles"
-            VALUE "ProductVersion", "0.1.0"
+            VALUE "ProductVersion", "0.1.3"
         END
     END
     BLOCK "VarFileInfo"

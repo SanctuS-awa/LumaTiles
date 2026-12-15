@@ -1,4 +1,5 @@
 #include "Dock.h"
+#include "DesktopLayer.h"
 #include <windowsx.h>
 #include <shellscalingapi.h>
 #include <wtsapi32.h>
@@ -99,6 +100,8 @@ void App::arranged(){
     NotifyWinEvent(EVENT_OBJECT_REORDER,window,OBJID_CLIENT,CHILDID_SELF);
 }
 void App::changed(){
+    desk.libraryTheme=config.theme;desk.libraryAccent=config.accent;
+    if(desk.editing)desk.library.refresh();
     ++revision;
     work.write(config);
     panel.sync();
@@ -149,7 +152,7 @@ void App::lower(){
     layer=manual=false;
     pose.motion.lift={};
     const bool hide=blocked()||config.hidden;
-    SetWindowPos(window,HWND_BOTTOM,0,0,0,0,stack|(hide?SWP_HIDEWINDOW:0));
+    SetWindowPos(window,luma::desktop::anchor(),0,0,0,0,stack|(hide?SWP_HIDEWINDOW:0));
     place(true);
 }
 void App::policy(){
@@ -177,7 +180,7 @@ void App::policy(){
             dirty=true;
         }
         if(!IsWindowVisible(window)){
-            SetWindowPos(window,layer?HWND_TOPMOST:HWND_BOTTOM,0,0,0,0,stack|SWP_SHOWWINDOW);
+            SetWindowPos(window,layer?HWND_TOPMOST:luma::desktop::anchor(),0,0,0,0,stack|SWP_SHOWWINDOW);
             dirty=true;
         }
         if(edge.fullyCovered()&&!layer&&hover&&!gesture){
@@ -344,10 +347,14 @@ void App::loop(){
             TranslateMessage(&msg);DispatchMessageW(&msg);
         }
         if(closing)break;
+        if(!desk.editorChanges.empty()){
+            desk.flushEditorChanges();
+            continue;
+        }
         const bool draw=gpu && (dirty||animating) && !config.hidden && !blocked() && IsWindowVisible(window) && !IsIconic(window) &&
                          (!edge.fullyCovered()||layer||gesture||gpu->frames==0);
-        HANDLE signals[1+widgets::cardCount]{};
-        widgets::Card* pending[1+widgets::cardCount]{};
+        HANDLE signals[1+widgets::maxCards]{};
+        widgets::Card* pending[1+widgets::maxCards]{};
         DWORD n=0;
         if(draw)signals[n++]=gpu->ready();
         if(gpu)n+=desk.collect(signals+n,pending+n);
@@ -449,7 +456,7 @@ int App::run(){
     if(!oleDrop)DragAcceptFiles(window,TRUE);
     WTSRegisterSessionNotification(window,NOTIFY_FOR_THIS_SESSION);
     trayIcon();
-    SetWindowPos(window,HWND_BOTTOM,0,0,0,0,stack|(config.hidden?0:SWP_SHOWWINDOW));
+    SetWindowPos(window,luma::desktop::anchor(),0,0,0,0,stack|(config.hidden?0:SWP_SHOWWINDOW));
     if(!ensureEdge())notify(L"边缘唤出暂不可用，正在重试。可从通知区域显示程序坞。");
     active=true;
     sources.poll();
@@ -459,7 +466,19 @@ int App::run(){
         syncWallpaper();return &background;
     };
     desk.warn=[this](const wchar_t* text){notify(text);};
+    desk.libraryTheme=config.theme;desk.libraryAccent=config.accent;
     desk.preferencesChanged=[this]{panel.sync();};
+    desk.leaveEditor=[this]{panel.leaveLibrary();};
+    desk.desktopChanged=[this](HWND after){
+        if(blocked())return;
+        if(!config.hidden&&!layer&&!busy()){
+            if(IsIconic(window))ShowWindow(window,SW_SHOWNOACTIVATE);
+            SetWindowPos(window,after,0,0,0,0,stack|SWP_SHOWWINDOW);
+            dirty=true;
+        }
+        nextVisibility=0;
+        if(config.wallpaperMode!=2&&sources.hasLayer())SetTimer(window,sampleLayer,50,nullptr);
+    };
     try{
         desk.music.synthetic=isolated&&widgetTest&&musicTest;
         desk.music.liveTest=isolated&&widgetTest&&musicLive&&!musicTest;

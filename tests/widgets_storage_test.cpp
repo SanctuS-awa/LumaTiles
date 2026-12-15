@@ -1,8 +1,11 @@
 #include "Storage.h"
 #include "TaskTint.h"
+#include <cstring>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <thread>
 
 namespace fs = std::filesystem;
 using namespace widgets;
@@ -39,10 +42,14 @@ int main() {
     legacy.taskTint = 3;
     legacy.doubleWidth[int(Kind::Calendar)] = true;
     legacy.dates = {{2026,12,15,L"旧值"}};
+    legacy.extras.emplace_back();
+    legacy.stacks.push_back({{1,2}});
+    legacy.profiles.push_back(legacy.capture(L"旧值"));
     legacy.slots[4].visible = false;
     REQUIRE(loadState(dir, legacy));
     REQUIRE(legacy.taskTint == 0);
     REQUIRE(legacy.doubleWidth == defaultWidths && legacy.dates.empty());
+    REQUIRE(legacy.extras.empty() && legacy.profiles.empty() && legacy.stacks.empty());
     REQUIRE(!legacy.musicOnline && legacy.slots[4].visible && !legacy.slots[4].placed);
     REQUIRE(legacy.city.empty() && legacy.latitude == 0 && legacy.longitude == 0 && !legacy.slots[3].placed);
     REQUIRE(legacy.zoom == 85 && legacy.inkMode == 1 && legacy.digital && !legacy.locked);
@@ -251,6 +258,246 @@ int main() {
     REQUIRE(loadState(dir, parsed) && parsed.tasks.size() == 2 && parsed.zoom == 115);
     fs::resize_file(backup, 0);
     REQUIRE(!loadState(dir, parsed) && parsed.tasks.size() == 2);
+    // V6 saves the current instances and named layouts separately. Applying a
+    // saved layout must never rewind the user's calendar, checklist or consent.
+    State editor = test;
+    editor.doubleWidth[1]=true;
+    editor.dates={{2028,3,2,L"搬家"}};
+    REQUIRE(saveState(dir,editor));
+    const auto v5Length=fs::file_size(live);
+    const auto old=editor.capture(L"日常");
+    editor.profiles.push_back(old);
+    editor.extras={
+        {Kind::Weather,{true,true,L"屏 2",.75,.4},false,false,L"广州",23.13,113.26},
+        {Kind::Clock,{false,true,L"屏 2",.1,.8},false,true},
+        {Kind::Music,{},true},
+        {Kind::Calendar,{},false},
+        {Kind::Tasks,{},true}
+    };
+    editor.slot(cardCount+3).monitor=L"第二屏";
+    editor.digital=editor.locked=false;
+    editor.zoom=95;
+    editor.doubleWidth[2]=false;
+    editor.city=L"北京";editor.latitude=39.90;editor.longitude=116.4;
+    const auto second=editor.capture(L"旅行 🌆");
+    editor.profiles.push_back(second);
+    editor.slot(cardCount).x=.25;
+    for(auto& slot:editor.slots)slot.visible=false;
+    REQUIRE(editor.anyVisible());
+    for(auto& e:editor.extras)e.slot.visible=false;
+    REQUIRE(!editor.anyVisible());
+    editor.slot(cardCount).visible=true;
+    REQUIRE(editor.anyVisible());
+    REQUIRE(saveState(dir,editor)&&fs::file_size(backup)==v5Length);
+    {
+        std::ifstream f(live,std::ios::binary);
+        f.seekg(3);
+        REQUIRE(f.get()==6);
+    }
+    REQUIRE(loadState(dir,parsed)&&parsed.profiles==editor.profiles&&parsed.extras==editor.extras);
+    const State& loaded=parsed;
+    REQUIRE(loaded.slot(0)==editor.slots[0] && loaded.slot(cardCount).x==.25);
+    REQUIRE(loaded.slot(cardCount+3).monitor==L"第二屏");
+    REQUIRE(loaded.profiles[1].extras[0].slot.x==.75);
+    parsed.musicOnline=false;
+    parsed.inkMode=1;
+    parsed.taskTint=0;
+    parsed.tasks={{L"最新待办",true}};
+    parsed.dates={{2031,2,1,L"生日"}};
+    parsed.apply(parsed.profiles[0]);
+    REQUIRE(parsed.capture(old.name)==old && parsed.profiles.size()==2);
+    parsed.apply(parsed.profiles[1]);
+    REQUIRE(parsed.capture(second.name)==second && parsed.profiles==editor.profiles);
+    REQUIRE(!parsed.musicOnline && parsed.inkMode==1 && parsed.taskTint==0);
+    REQUIRE(parsed.tasks.size()==1 && parsed.tasks.front().text==L"最新待办" && parsed.tasks.front().done);
+    REQUIRE(parsed.dates.size()==1 && parsed.dates.front().title==L"生日");
+    // The first edited record still has a recoverable v5 backup.
+    fs::resize_file(live,fs::file_size(live)-1);
+    REQUIRE(loadState(dir,parsed)&&parsed.profiles.empty()&&parsed.extras.empty());
+    REQUIRE(parsed.capture(old.name)==old && parsed.dates==editor.dates);
+    // An instance-only and a profiles-only configuration both need v6.
+    State one=editor;
+    one.profiles.clear();
+    REQUIRE(saveState(dir,one)&&loadState(dir,parsed)&&parsed.extras==one.extras&&parsed.profiles.empty());
+    one.extras.clear();
+    one.profiles=editor.profiles;
+    REQUIRE(saveState(dir,one)&&loadState(dir,parsed)&&parsed.extras.empty()&&parsed.profiles==one.profiles);
+    auto rejected=[&](auto change){
+        auto bad=editor;
+        change(bad);
+        return !saveState(dir,bad);
+    };
+    REQUIRE(rejected([](State& s){s.extras.resize(maxCards-cardCount+1);}));
+    REQUIRE(rejected([](State& s){s.extras[0].kind=Kind(256);}));
+    REQUIRE(rejected([](State& s){s.extras[0].longitude=-181;}));
+    REQUIRE(rejected([](State& s){s.extras[0].city=L"\n杭州";}));
+    REQUIRE(rejected([](State& s){s.extras[1].wideCard=true;}));
+    REQUIRE(rejected([](State& s){s.extras[2].wideCard=false;}));
+    REQUIRE(rejected([](State& s){s.profiles.resize(maxProfiles+1,s.profiles.back());}));
+    REQUIRE(rejected([](State& s){s.profiles[0].name=L"　 ";}));
+    REQUIRE(rejected([](State& s){s.profiles[0].name.assign(maxProfileName+1,L'长');}));
+    REQUIRE(rejected([](State& s){s.profiles[0].zoom=255;}));
+    REQUIRE(rejected([](State& s){s.profiles[1].extras[0].slot.x=std::numeric_limits<double>::quiet_NaN();}));
+    REQUIRE(loadState(dir,parsed)&&parsed.profiles==one.profiles&&parsed.extras.empty());
+    // Worst-case UTF-16 data must round-trip within the allocation bound.
+    State full;
+    full.tasks.assign(128,{std::wstring(120,L'事'),false});
+    full.dates.assign(maxDates,{2028,2,29,std::wstring(maxDateTitle,L'日')});
+    full.city.assign(48,L'城');
+    for(auto& slot:full.slots)slot.monitor.assign(256,L'屏');
+    full.extras.assign(maxCards-cardCount,Extra{Kind::Weather,full.slots[0],true,false,full.city,0,0});
+    for(int i=0;i<maxProfiles;++i)
+        full.profiles.push_back(full.capture(std::wstring(maxProfileName,wchar_t(L'甲'+i))));
+    REQUIRE(saveState(dir,full)&&loadState(dir,parsed)&&parsed.profiles==full.profiles);
+    REQUIRE(parsed.tasks.size()==128&&parsed.dates==full.dates&&parsed.extras==full.extras);
+    // Damaging a byte inside the last profile recovers the previous v6.
+    {
+        std::fstream file(live,std::ios::binary|std::ios::in|std::ios::out);
+        file.seekp(-5,std::ios::end);
+        file.put(1);
+        REQUIRE(file);
+    }
+    REQUIRE(loadState(dir,parsed)&&parsed.profiles==one.profiles&&parsed.extras.empty());
+    // v7 changes the allowed kind IDs, not the original five slots. Check
+    // both kinds independently, together and in a non-active profile only.
+    const Extra systemCard{Kind::System,{true,true,L"主屏",.25,.75},true};
+    const Extra battery{Kind::Battery,{false,true,L"副屏",.92,.08},false};
+    for(int mask:{1,2,3})for(bool historyOnly:{false,true}){
+        State telemetry=one;
+        if(mask&1)telemetry.extras.push_back(systemCard);
+        if(mask&2)telemetry.extras.push_back(battery);
+        if(historyOnly){
+            telemetry.profiles.push_back(telemetry.capture(L"设备状态"));
+            telemetry.extras.clear();
+        }
+        REQUIRE(saveState(dir,telemetry)&&loadState(dir,parsed));
+        REQUIRE(parsed.extras==telemetry.extras&&parsed.profiles==telemetry.profiles);
+        REQUIRE(parsed.slots==telemetry.slots&&parsed.doubleWidth==telemetry.doubleWidth);
+        std::ifstream input(live,std::ios::binary);
+        using ByteReader=std::istreambuf_iterator<char>;
+        std::vector<unsigned char> data(ByteReader{input},ByteReader{});
+        input.close();
+        REQUIRE(data.size()>=8&&data[3]==7);
+        // Make an otherwise well-formed, checksum-valid v6 file. A v6
+        // decoder must reject IDs 5 and 6 in either instance list.
+        data[3]=6;
+        uint32_t hash=2166136261u;
+        for(size_t i=0;i<data.size()-sizeof(hash);++i)hash=(hash^data[i])*16777619u;
+        std::memcpy(data.data()+data.size()-sizeof(hash),&hash,sizeof(hash));
+        {
+            std::ofstream file(live,std::ios::binary|std::ios::trunc);
+            REQUIRE(file.write(reinterpret_cast<const char*>(data.data()),std::streamsize(data.size())));
+        }
+        fs::resize_file(backup,0);
+        parsed=one;
+        REQUIRE(!loadState(dir,parsed)&&parsed.profiles==one.profiles&&parsed.extras.empty());
+        REQUIRE(saveState(dir,one)&&loadState(dir,parsed));
+        std::ifstream reverted(live,std::ios::binary);
+        reverted.seekg(3);
+        REQUIRE(reverted.get()==6);
+    }
+    // v8 persists page order and active offsets for each layout. A stack
+    // containing only the original calendar and tasks needs no extra cards.
+    auto versionByte = [&]{
+        std::ifstream f(live,std::ios::binary);
+        f.seekg(3);
+        return f.get();
+    };
+    State agenda;
+    REQUIRE(!acceptsStack(agenda,{1,2}));
+    agenda.doubleWidth[1]=true;
+    agenda.slot(2).visible=false;
+    agenda.stacks={{{2,1},1,false}};
+    REQUIRE(acceptsStack(agenda,{1,2})&&acceptsStack(agenda,{2,1}));
+    REQUIRE(saveState(dir,agenda)&&versionByte()==8&&loadState(dir,parsed));
+    REQUIRE(parsed.stacks==agenda.stacks&&parsed.slot(1).visible&&!parsed.slot(2).visible);
+    REQUIRE(parsed.extras.empty()&&parsed.profiles.empty());
+    agenda.stacks.clear();
+    REQUIRE(saveState(dir,agenda)&&versionByte()==5&&loadState(dir,parsed)&&parsed.stacks.empty());
+
+    State mixed;
+    mixed.extras={systemCard,battery,{Kind::Weather,{false},true,false,L"New York"},
+                  {Kind::Weather,{false},true},{Kind::Clock,{},false,true}};
+    REQUIRE(mixed.kindAt(1)==Kind::Calendar&&mixed.kindAt(6)==Kind::Battery);
+    REQUIRE(mixed.wideAt(5)&&!mixed.wideAt(6)&&!acceptsStack(mixed,{5,6}));
+    mixed.extras[1].wideCard=true;
+    mixed.doubleWidth[2]=false;
+    REQUIRE(acceptsStack(mixed,{6,5})&&acceptsStack(mixed,{5,6}));
+    REQUIRE(acceptsStack(mixed,{3,7,8})&&acceptsStack(mixed,{8,3})); // Empty preset pages.
+    REQUIRE(acceptsStack(mixed,{0,9})&&acceptsStack(mixed,{9,0}));
+    REQUIRE(!acceptsStack(mixed,{})&&!acceptsStack(mixed,{3})&&!acceptsStack(mixed,{7,7}));
+    REQUIRE(!acceptsStack(mixed,{-1,1})&&!acceptsStack(mixed,{3,10})&&!acceptsStack(mixed,{3,256}));
+    REQUIRE(!acceptsStack(mixed,{4,3})&&!acceptsStack(mixed,{0,1})&&!acceptsStack(mixed,{5,6,7}));
+    mixed.city=L"new york";
+    REQUIRE(!acceptsStack(mixed,{3,7,8}));
+    mixed.city=L"北京";
+    mixed.slot(0).visible=mixed.slot(2).visible=false;
+    mixed.stacks={{{5,6},0,true},{{2,1},1,false},{{7,3,8},1,false},{{0,9},1,false}};
+    mixed.profiles.push_back(mixed.capture(L"全部叠放"));
+    mixed.slot(5).visible=false; // Hidden stack retains its current page.
+    mixed.stacks[2]={{3,8,7},0,false};
+    REQUIRE(saveState(dir,mixed)&&versionByte()==8&&loadState(dir,parsed));
+    REQUIRE(parsed.capture(L"")==mixed.capture(L"")&&parsed.profiles==mixed.profiles);
+    REQUIRE(parsed.stackOf(6)==0&&parsed.stackOf(2)==1&&parsed.stackOf(3)==2&&parsed.stackOf(9)==3);
+    REQUIRE(parsed.stackOf(4)==-1&&!parsed.slot(5).visible&&!parsed.slot(6).visible);
+    parsed.tasks={{L"独立的待办",false}};
+    parsed.apply(parsed.profiles.front());
+    REQUIRE(parsed.capture(L"全部叠放")==mixed.profiles.front()&&parsed.tasks.size()==1);
+    auto invalidStack=[&](auto change){
+        State bad=mixed;
+        change(bad);
+        return !saveState(dir,bad);
+    };
+    REQUIRE(invalidStack([](State& s){s.stacks[0].active=-1;}));
+    REQUIRE(invalidStack([](State& s){s.stacks[0].active=2;}));
+    REQUIRE(invalidStack([](State& s){s.stacks[0].members.clear();}));
+    REQUIRE(invalidStack([](State& s){s.stacks[1].members[0]=maxCards;}));
+    REQUIRE(invalidStack([](State& s){s.stacks.push_back({{6,5}});}));
+    REQUIRE(invalidStack([](State& s){s.slot(0).visible=true;}));
+    REQUIRE(invalidStack([](State& s){s.digital=true;}));
+    REQUIRE(invalidStack([](State& s){s.extras[3].city=s.city;}));
+    REQUIRE(invalidStack([](State& s){s.profiles[0].stacks[1].members={4,1};}));
+    REQUIRE(invalidStack([](State& s){s.profiles[0].extras[1].slot.visible=true;}));
+    REQUIRE(loadState(dir,parsed)&&parsed.stacks==mixed.stacks);
+    State archived;
+    archived.profiles=mixed.profiles;
+    REQUIRE(saveState(dir,archived)&&versionByte()==8&&loadState(dir,parsed));
+    REQUIRE(parsed.stacks.empty()&&parsed.profiles==mixed.profiles);
+    // Valid checksum but invalid page count, active page, flag or card ID
+    // in the final profile. Each read should recover the previous desktop.
+    {
+        std::ifstream input(live,std::ios::binary);
+        using It=std::istreambuf_iterator<char>;
+        const std::vector<unsigned char> bytes(It{input},It{});
+        input.close();
+        REQUIRE(bytes.size()>9);
+        for(int offset:{9,8,7,5}){
+            auto corrupted=bytes;
+            corrupted[corrupted.size()-offset]=255;
+            uint32_t hash=2166136261u;
+            for(size_t i=0;i<corrupted.size()-sizeof(hash);++i)hash=(hash^corrupted[i])*16777619u;
+            std::memcpy(corrupted.data()+corrupted.size()-sizeof(hash),&hash,sizeof(hash));
+            std::ofstream file(live,std::ios::binary|std::ios::trunc);
+            REQUIRE(file.write(reinterpret_cast<const char*>(corrupted.data()),std::streamsize(corrupted.size())));
+            file.close();
+            REQUIRE(loadState(dir,parsed)&&parsed.stacks==mixed.stacks);
+        }
+    }
+    mixed.stacks.clear();
+    mixed.profiles.clear();
+    REQUIRE(saveState(dir,mixed)&&versionByte()==7&&loadState(dir,parsed));
+    REQUIRE(parsed.stacks.empty()&&parsed.extras==mixed.extras&&parsed.profiles.empty());
+    // A reader that doesn't share delete can briefly prevent an atomic
+    // page switch from replacing widgets.dat. Never lose the new selection.
+    {
+        HANDLE reader=CreateFileW(live.c_str(),GENERIC_READ,FILE_SHARE_READ,
+                                  nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        REQUIRE(reader!=INVALID_HANDLE_VALUE);
+        std::jthread release([reader]{Sleep(12);CloseHandle(reader);});
+        mixed.tasks={{L"保存翻页",false}};
+        REQUIRE(saveState(dir,mixed)&&loadState(dir,parsed));
+        REQUIRE(parsed.tasks.size()==1&&parsed.tasks.front().text==L"保存翻页");
+    }
     REQUIRE(fs::remove(live) && fs::remove(backup) && fs::remove(dir));
     return 0;
 }
