@@ -88,7 +88,9 @@ void Art::battery(){
     const bool full=mains&&b.percent==100;
     const auto green=v.contrast?ink:ColorF(v.light?0x007537:0x75f699);
     const auto tint=!known?subtle:b.charging||full?green:b.saver?orange:b.percent<=20?red:green;
-    const Point center=v.wideCard?Point{83,84}:Point{side*.5f,64};
+    const auto& accessories=v.telemetry.accessories;
+    const bool connected=!accessories.empty();
+    const Point center=v.wideCard?Point{83,84}:Point{side*.5f,connected?56.f:64.f};
     std::wstring_view state,detail;
     std::wstring estimate;
     if(missing||b.presence==Presence::Unknown){
@@ -143,7 +145,20 @@ void Art::battery(){
         dc->FillRoundedRectangle(RoundedRect(RectF(x-10,y-6,x+10,y+9),7,7),brush(ink));
         dc->FillRoundedRectangle(RoundedRect(RectF(x-10,y-7,x+10,y),2,2),brush(ink));
     }else if(!known)label(L"—",Font::Time,30,center.x,center.y,65,subtle);
-    if(v.wideCard){
+    if(connected){
+        const int count=std::min(int(accessories.size()),v.wideCard?3:1);
+        const float x=v.wideCard?158.f:15.f,right=v.wideCard?333.f:153.f;
+        const float y0=v.wideCard?84.f-16.f*(count-1):137.f;
+        if(!v.wideCard)label(state,Font::City,12,84,110,141,subtle);
+        else label(state,Font::City,16,x,y0-28,right-x,ink,true);
+        for(int i=0;i<count;++i){
+            const auto& item=accessories[i];
+            const float y=y0+32*i;
+            gauge({x+8,y},7,2.4f,float(item.percent),item.percent<=20?red:green);
+            label(item.name,Font::Item,12,x+22,y,right-x-61,ink,true);
+            label(meterReading(item.percent),Font::Time,12,right-17,y,37,ink);
+        }
+    }else if(v.wideCard){
         label(L"电池",Font::Title,15,163,detail.empty()?62.f:45.f,160,subtle,true);
         label(state,Font::Title,22,162,detail.empty()?96.f:80.f,170,ink,true);
         label(detail,Font::Item,13,163,115,174,subtle,true);

@@ -1,10 +1,23 @@
 // Private to WidgetArt.cpp. All positions use the same local DIP coordinates
 // for painting and input, even while the surrounding glass is depressed.
-constexpr Box songLines{11,71,339,121}, waitingAction{103,89,337,127};
 constexpr Box backKey{193,121,235,160}, playKey{241,121,285,160}, nextKey{291,121,333,160};
 
-int musicHit(const luma::Track& song,float x,float y){
-    if(inside(song.connected ? songLines : waitingAction,x,y))return MusicLyrics;
+struct MusicLayout {
+    const float progress,edge,metaX,textX;
+    explicit MusicLayout(const View& v):progress(v.detail.value()),
+        edge(41+57*progress),metaX(72+61*progress),
+        // Give the expanding sleeve room before its corner reaches the cue.
+        textX(133-114*(1-progress)*(1-progress)*(1-progress)){}
+    Box cover()const{return {19,16,19+edge,16+edge};}
+    Box lyrics()const{return {textX-6,64,339,121};}
+    Box waitingAction()const{return {103+23*progress,89,337,127};}
+};
+
+int musicHit(const View& v,float x,float y){
+    const auto& song=v.music.track;
+    const MusicLayout layout(v);
+    if(song.connected&&inside(layout.cover(),x,y))return MusicCover;
+    if(inside(song.connected ? layout.lyrics() : layout.waitingAction(),x,y))return MusicLyrics;
     if(!song.connected)return None;
     if(song.canPrev && inside(backKey,x,y))return MusicPrev;
     if(song.canToggle && inside(playKey,x,y))return MusicPlay;
@@ -18,6 +31,7 @@ struct AlbumArt {
     std::weak_ptr<const luma::Bytes> source;
     ComPtr<ID2D1Device> device;
     ComPtr<ID2D1BitmapBrush> image;
+    float imageEdge=1.f;
     void update(ID2D1DeviceContext* dc,const std::shared_ptr<const luma::Bytes>& bytes){
         if(!bytes){source.reset();device.Reset();image.Reset();return;}
         ComPtr<ID2D1Device> active;
@@ -55,31 +69,23 @@ struct AlbumArt {
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,D2D1_ALPHA_MODE_PREMULTIPLIED),96,96);
         if(FAILED(dc->CreateBitmapFromWicBitmap(pixels.Get(),&props,&bitmap))||
            FAILED(dc->CreateBitmapBrush(bitmap.Get(),&image)))return;
-        const float scale=48.f/size;
-        image->SetTransform(D2D1::Matrix3x2F::Scale(scale,scale)*D2D1::Matrix3x2F::Translation(18,15));
+        imageEdge=float(size);
     }
-    void draw(Art& a){
+    void draw(Art& a,const MusicLayout& layout){
         const auto& t=a.v.music.track;
         update(a.dc,t.connected?t.cover:nullptr);
-        const float x=18,y=t.connected?15.f:46.f,s=t.connected?48.f:76.f;
-        auto tile=RoundedRect(RectF(x,y,x+s,y+s),s*.21f,s*.21f);
-        if(!a.v.contrast){
-            auto shadow=tile;
-            shadow.rect.top+=2;shadow.rect.bottom+=2;
-            a.dc->FillRoundedRectangle(shadow,a.brush(ColorF(0x000000,.18f)));
+        const float press=a.v.pressed==MusicCover?1.4f:0.f;
+        const float s=t.connected?layout.edge-2*press:76.f+22.f*layout.progress;
+        const float x=19+press,y=t.connected?16.f+press:(side-s)*.5f;
+        const float radius=t.connected?10+5*layout.progress:16;
+        const auto tile=RoundedRect(RectF(x,y,x+s,y+s),radius,radius);
+        if(image){
+            const float scale=s/imageEdge;
+            image->SetTransform(D2D1::Matrix3x2F::Scale(scale,scale)*D2D1::Matrix3x2F::Translation(x,y));
+            a.dc->FillRoundedRectangle(tile,image.Get());
         }
-        if(image)a.dc->FillRoundedRectangle(tile,image.Get());
         else{
-            if(a.v.contrast)a.dc->FillRoundedRectangle(tile,a.brush(a.ink));
-            else{
-                D2D1_GRADIENT_STOP stops[]={{0,ColorF(0xff836b)},{.58f,ColorF(0xfa365c)},{1,ColorF(0xcb1452)}};
-                ComPtr<ID2D1GradientStopCollection> ramp;
-                ComPtr<ID2D1LinearGradientBrush> gradient;
-                check(a.dc->CreateGradientStopCollection(stops,3,&ramp));
-                check(a.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(
-                    Point2F(x,y),Point2F(x+s*.42f,y+s)),ramp.Get(),&gradient));
-                a.dc->FillRoundedRectangle(tile,gradient.Get());
-            }
+            a.dc->FillRoundedRectangle(tile,a.brush(a.v.contrast?a.ink:ColorF(0xfa365c)));
             auto note=a.v.contrast?a.opposite:ColorF(0xffffff);
             for(int i=0;i<2;++i){
                 float cx=x+s*(.42f+i*.29f),cy=y+s*(.71f-i*.055f);
@@ -88,7 +94,7 @@ struct AlbumArt {
             }
             a.stroke(Point2F(x+s*.44f,y+s*.32f),Point2F(x+s*.69f,y+s*.265f),s*.092f,note);
         }
-        a.dc->DrawRoundedRectangle(tile,a.brush(a.v.contrast?a.opposite:ColorF(0xffffff,.28f)),.85f);
+        if(t.connected)a.focus(MusicCover,tile.rect,radius);
     }
 };
 
@@ -105,37 +111,45 @@ struct LyricRow {
     int current=-1;
     ComPtr<IDWriteTextLayout> layout;
     UINT rowCount{},units{};
+    float width=0,size=18.f;
     static constexpr float height=23;
 
-    void update(Resources& resources,const MusicView& m,const luma::Line& line){
-        if(layout && current==m.current && lyrics.lock()==m.lyrics)return;
+    void update(Resources& resources,const MusicView& m,const luma::Line& line,const MusicLayout& placement){
+        const float room=331-placement.textX;
+        if(layout&&current==m.current&&lyrics.lock()==m.lyrics&&room==width)return;
         auto text=singleRow(line.text);
-        auto* fmt=resources.format({Font::Title,17.5f,true});
+        auto* fmt=resources.format({Font::Title,18.f,true});
         ComPtr<IDWriteTextLayout> shaped;
-        check(resources.write->CreateTextLayout(text.data(),UINT32(text.size()),fmt,314.f,16384.f,&shaped));
+        check(resources.write->CreateTextLayout(text.data(),UINT32(text.size()),fmt,room,16384.f,&shaped));
+        const float requested=18.f-(placement.textX-19.f)/57.f;
+        if(requested<18)check(shaped->SetFontSize(requested,{0,UINT32(text.size())}));
         check(shaped->SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK));
         check(shaped->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR));
         check(shaped->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM,height,18.f));
         DWRITE_TEXT_METRICS metrics{};
         check(shaped->GetMetrics(&metrics));
-        if(metrics.lineCount>1){
-            check(shaped->SetFontSize(16.f,{0,UINT32(text.size())}));
+        size=requested;
+        if(metrics.lineCount>2){
+            size=requested-1.5f;
+            check(shaped->SetFontSize(size,{0,UINT32(text.size())}));
             check(shaped->GetMetrics(&metrics));
         }
         rowCount=std::max(1u,metrics.lineCount);
         units=UINT(text.size());
         layout=shaped;
+        width=room;
         lyrics=m.lyrics;current=m.current;
     }
 
-    void draw(Art& a){
+    void draw(Art& a,const MusicLayout& placement){
         const auto& m=a.v.music;
-        a.focus(MusicLyrics,songLines);
+        const float x0=placement.textX;
+        a.focus(MusicLyrics,placement.lyrics());
         if(!m.lyrics||m.lyrics->empty()){
             layout.Reset();
-            a.label(singleRow(m.status),Font::City,15,18,96,288,a.ink,true);
-            a.stroke(Point2F(322,92),Point2F(326,96),1.7f,a.subtle);
-            a.stroke(Point2F(326,96),Point2F(322,100),1.7f,a.subtle);
+            a.label(singleRow(m.status),Font::Item,14,x0,90,313-x0,a.subtle,true);
+            a.stroke(Point2F(322,86),Point2F(326,90),1.7f,a.subtle);
+            a.stroke(Point2F(326,90),Point2F(322,94),1.7f,a.subtle);
             return;
         }
         const auto& all=*m.lyrics;
@@ -145,10 +159,10 @@ struct LyricRow {
         if(!singing){
             layout.Reset();
             auto title=next==all.begin()?L"前奏":next==all.end()?L"尾奏":L"间奏";
-            a.label(title,Font::Title,16,18,next==all.end()?94.f:83.f,314,a.ink,true);
+            a.label(title,Font::Title,16,x0,next==all.end()?94.f:81.f,331-x0,a.ink,true);
         }else{
             const auto& line=all[size_t(m.current)];
-            update(a.resources,m,line);
+            update(a.resources,m,line,placement);
             // Map UTF-16 word timing through DirectWrite shaping. An emoji,
             // ligature or combining sequence lights as one visual cluster.
             const bool timed=!line.words.empty();
@@ -175,11 +189,11 @@ struct LyricRow {
                 row=std::floor(std::clamp(float(m.timeMs-line.startMs)/duration,0.f,1.f)*rowCount);
             }
             const float start=std::clamp(row,0.f,std::max(0.f,float(rowCount)-2));
-            const float top=rowCount==1&&next==all.end()?82.f:71.f;
-            auto origin=Point2F(18,top-start*height);
-            constexpr auto area=Box{16,70,334,119};
+            const float top=rowCount==1&&next==all.end()?82.f:68.f;
+            auto origin=Point2F(x0,top-start*height);
+            const auto area=Box{x0-2,67,334,115};
             a.dc->PushAxisAlignedClip(area,D2D1_ANTIALIAS_MODE_ALIASED);
-            a.drawText(layout.Get(),origin,17.5f,timed&&!a.v.contrast?alpha(a.ink,.76f):a.ink);
+            a.drawText(layout.Get(),origin,size,timed&&!a.v.contrast?alpha(a.ink,.78f):a.ink);
             if(timed&&!a.v.contrast){
                 auto sweep=[&](Box band){
                     if(band.right<=band.left||band.bottom<=band.top)return;
@@ -188,13 +202,14 @@ struct LyricRow {
                     a.dc->PopAxisAlignedClip();
                 };
                 const float baseline=origin.y+row*height;
-                sweep(RectF(16,70,334,baseline));
-                sweep(RectF(16,baseline,18+edge,baseline+height));
+                sweep(RectF(x0-2,67,334,baseline));
+                sweep(RectF(x0-2,baseline,x0+edge,baseline+height));
             }
             a.dc->PopAxisAlignedClip();
             if(rowCount>1)return;
         }
-        if(next!=all.end())a.label(singleRow(next->text),Font::Item,13.f,18,106,314,a.subtle,true);
+        if(next!=all.end())a.label(singleRow(next->text),Font::Item,12.8f,x0,104-2*placement.progress,
+                                  331-x0,alpha(a.ink,a.v.contrast?1.f:.70f),true);
     }
 };
 
@@ -208,20 +223,32 @@ void Art::music(){
     const auto& t=m.track;
     thread_local AlbumArt album;
     thread_local LyricRow cue;
-    album.draw(*this);
+    const MusicLayout placement(v);
+    album.draw(*this,placement);
     if(!t.connected){
         cue.layout.Reset();
-        label(L"网易云音乐",Font::Title,20,110,53,216,ink,true);
-        label(L"等待播放",Font::Item,14,110,78,216,subtle,true);
+        const auto waitingAction=placement.waitingAction();
+        const float left=waitingAction.left+7;
+        label(L"网易云音乐",Font::Title,20,left,53,326-left,ink,true);
+        label(L"等待播放",Font::Item,14,left,78,326-left,subtle,true);
         focus(MusicLyrics,waitingAction);
-        label(singleRow(m.status),Font::Item,13,110,108,205,ink,true);
+        label(singleRow(m.status),Font::Item,13,left,108,315-left,ink,true);
         stroke(Point2F(322,105),Point2F(325,108),1.55f,subtle);
         stroke(Point2F(325,108),Point2F(322,111),1.55f,subtle);
         return;
     }
-    label(singleRow(t.title),Font::City,16,78,28,211,ink,true);
+    // Keep the text formats finite while smoothly enlarging the title.
+    const float zoom=1.f+placement.progress*.21f;
+    const float x0=placement.metaX;
+    const float titleY=25+placement.progress*3;
+    auto title=resources.layout({Font::City,14.5f,true},singleRow(t.title),(291-x0)/zoom);
+    D2D1::Matrix3x2F titleBase;
+    dc->GetTransform(&titleBase);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom,zoom,Point2F(x0,titleY))*titleBase);
+    drawText(title.Get(),Point2F(x0,titleY-40),14.5f,ink);
+    dc->SetTransform(titleBase);
     auto credit=!t.artist.empty()?singleRow(t.artist):!t.album.empty()?singleRow(t.album):L"网易云音乐";
-    label(credit,Font::Item,13,78,49,211,subtle,true);
+    label(credit,Font::Item,12.4f,x0,46+placement.progress*4,291-x0,alpha(ink,v.contrast?1.f:.75f),true);
 
     // Each column is one real NetEase output peak, oldest to newest. Silence,
     // pause and unavailable meters collapse the columns to their baseline.
@@ -229,22 +256,22 @@ void Art::music(){
         const float x=303.f+6.5f*float(i);
         const float radius=1.55f;
         const float h=2.2f+14.f*t.levels[i];
-        dc->FillRoundedRectangle(RoundedRect(RectF(x-radius,39-h,x+radius,39+h),radius,radius),
+        dc->FillRoundedRectangle(RoundedRect(RectF(x-radius,36-h,x+radius,36+h),radius,radius),
                                  brush(t.playing?ink:subtle));
     }
-    cue.draw(*this);
+    cue.draw(*this,placement);
 
     // Preserve the rail and elapsed time even for streams with no duration.
     // Never turn a lyric cue or a fixed placeholder into an invented end time.
     const auto total=m.durationMs;
     auto elapsed=std::max<int64_t>(0,t.estimated?m.timeMs:t.positionMs);
     if(total>0)elapsed=std::min(elapsed,total);
-    constexpr float left=18.f,right=178.f,y=133.f,r=1.85f;
+    constexpr float left=19.f,right=173.f,y=133.f,r=1.55f;
     auto rail=[&](float end,float half,ColorF color){
         dc->FillRoundedRectangle(RoundedRect(RectF(left,y-half,end,y+half),half,half),brush(color));
     };
-    rail(right,r+.55f,alpha(opposite,.20f));
-    rail(right,r,alpha(ink,.38f));
+    rail(right,r+.35f,alpha(opposite,.16f));
+    rail(right,r,alpha(ink,.30f));
     if(total>0)rail(left+2*r+(right-left-2*r)*float(elapsed)/float(total),r,ink);
     constexpr float size=11.5f;
     label(songTime(elapsed),Font::Numeral,size,left,147,78,subtle,true);

@@ -1,6 +1,7 @@
 #include "WidgetArt.h"
 #include "TaskLayout.h"
 #include "TaskTint.h"
+#include "Personal.h"
 #include "Renderer.h"
 #include <d2d1_1.h>
 #include <dwrite.h>
@@ -13,6 +14,17 @@
 #include <tuple>
 
 namespace widgets {
+namespace personal {
+struct Texture {
+    // The card and the live settings preview share decoded pixels, but
+    // each swap chain creates its own Direct2D resource domain.
+    struct Entry {
+        Microsoft::WRL::ComPtr<ID2D1Device> device;
+        Microsoft::WRL::ComPtr<ID2D1BitmapBrush> brush;
+    };
+    Entry latest,other;
+};
+}
 namespace {
 using Microsoft::WRL::ComPtr;
 using luma::check;
@@ -104,7 +116,7 @@ struct Art {
     Art(Resources& res,ID2D1DeviceContext* ctx,const View& view)
         : resources(res),dc(ctx),v(view),
           ink(v.contrast ? systemInk(COLOR_WINDOWTEXT) : ColorF(v.light ? 0x0e1420 : 0xffffff)),
-          subtle(alpha(ink,v.contrast ? 1.f : .85f)),
+          subtle(alpha(ink,v.contrast ? 1.f : .80f)),
           opposite(v.contrast ? systemInk(COLOR_WINDOW) : ColorF(v.light ? 0xffffff : 0x060b14)),
           blue(v.contrast ? ink : ColorF(v.light ? 0x0054b4 : 0x8bd5ff)),
           red(v.contrast ? ink : ColorF(v.light ? 0xc31524 : 0xff8177)),
@@ -141,19 +153,12 @@ struct Art {
     void drawText(IDWriteTextLayout* glyphs,Point origin,float size,ColorF col,bool solidBacking=false){
         constexpr auto flags=D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
         if(!v.contrast && !solidBacking){
-            // Sub-DIP offsets follow just the cached glyphs. The small reverse
-            // rim separates thin strokes from highlights and dark foliage
-            // without changing the glass between characters.
-            auto shade=[&](float dx,float dy,float opacity){
-                dc->DrawTextLayout(Point2F(origin.x+dx,origin.y+dy),glyphs,
-                                   brush(alpha(opposite,opacity*col.a)),flags);
-            };
-            const bool fine=(v.kind==Kind::Weather || v.kind==Kind::Music) && size<=15;
-            const float radius=fine ? .75f : size<=15 ? .63f : .78f;
-            shade(-radius,0,fine ? .34f : .17f);
-            shade( radius,0,fine ? .34f : .17f);
-            shade(0,-radius,fine ? .28f : .14f);
-            shade(0,radius+.12f,fine ? .52f : v.light ? .19f : .32f);
+            // The glass shader protects local contrast. A single soft offset
+            // preserves the counters of small CJK glyphs at fractional DPI.
+            const bool finePrint=size<15.f;
+            const float shade=v.light?.14f:finePrint?.32f:.24f;
+            dc->DrawTextLayout(Point2F(origin.x,origin.y+(finePrint?.62f:.84f)),glyphs,
+                               brush(alpha(opposite,shade*col.a)),flags);
         }
         dc->DrawTextLayout(origin,glyphs,brush(col),flags);
     }
@@ -172,6 +177,7 @@ struct Art {
     }
     void clock(bool digital);
     void countdown();
+    void countdownFace(bool picker);
     void calendar(const State& state);
     void tasks(const State& state);
     void weather();
@@ -179,12 +185,33 @@ struct Art {
     void gauge(Point center,float radius,float width,float percent,ColorF tint);
     void systemStatus();
     void battery();
+    void note();
+    void photos();
+    void shelf();
     void contents(const State& state);
     void pageDots(const StackVisual& stack,float width,float visibility);
 };
 
 std::wstring pairDigits(unsigned n){
     return (n<10 ? L"0" : L"")+std::to_wstring(n);
+}
+
+// Fade transformed content as a unit only during a transition. A settled
+// card draws straight to the swap chain without any intermediate layers.
+template<class Draw>
+void detailLayer(Art& art,float amount,Point anchor,float scale,float dy,Draw draw){
+    if(amount<=0)return;
+    if(amount>=1&&scale==1&&dy==0){draw();return;}
+    auto* dc=art.dc;
+    D2D1::Matrix3x2F base;
+    dc->GetTransform(&base);
+    const D2D1_LAYER_PARAMETERS1 layer{D2D1::InfiniteRect(),nullptr,D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        D2D1::Matrix3x2F::Identity(),amount,nullptr,D2D1_LAYER_OPTIONS1_NONE};
+    if(amount<1)dc->PushLayer(&layer,nullptr);
+    dc->SetTransform(D2D1::Matrix3x2F::Scale(scale,scale,anchor)*D2D1::Matrix3x2F::Translation(0,dy)*base);
+    auto restore=[&]{dc->SetTransform(base);if(amount<1)dc->PopLayer();};
+    try{draw();}catch(...){restore();throw;}
+    restore();
 }
 
 #include "WeatherArt.inl"
@@ -240,6 +267,7 @@ void Art::clock(bool digital){
 #include "CalendarArt.inl"
 
 #include "TaskArt.inl"
+#include "PersonalArt.inl"
 
 void Art::contents(const State& state){
     switch(v.kind){
@@ -250,6 +278,9 @@ void Art::contents(const State& state){
     case Kind::Music:    music(); break;
     case Kind::System:   systemStatus(); break;
     case Kind::Battery:  battery(); break;
+    case Kind::Note:     note(); break;
+    case Kind::Photos:   photos(); break;
+    case Kind::Shelf:    shelf(); break;
     }
 }
 
@@ -264,6 +295,11 @@ void Art::pageDots(const StackVisual& stack,float width,float visibility){
         const bool more=(i==0&&first>0)||(i==shown-1&&first+shown<stack.count);
         const Point p{width-6.f,side*.5f+(i-(shown-1)*.5f)*8.f};
         const float r=selected?2.1f:more?1.05f:1.55f;
+        if(selected&&stack.previous&&!v.contrast){
+            const float travel=std::clamp(stack.previous->position(),-1.f,1.f);
+            const float y=p.y-std::clamp(travel*8.f,-8.f*(shown-i-1),8.f*i);
+            stroke({p.x,y},{p.x,p.y},3.25f,alpha(ink,visibility*.64f));
+        }
         disk(p,r+.65f,alpha(opposite,(v.contrast?1.f:.35f)*visibility));
         if(v.contrast&&!selected)
             dc->DrawEllipse(D2D1::Ellipse(p,r,r),brush(alpha(ink,visibility)),1.f);
@@ -274,9 +310,11 @@ void Art::pageDots(const StackVisual& stack,float width,float visibility){
 } // namespace
 
 int hit(const State& state,const View& v,float x,float y){
+    if(personalKind(v.kind))return personalHit(v,x,y);
     if(x<0 || y<0 || y>=side || x>=(v.wideCard ? wide : side)) return None;
-    if(v.kind==Kind::Music) return musicHit(v.music.track,x,y);
-    if(v.kind==Kind::System||v.kind==Kind::Battery||v.kind==Kind::Weather) return None;
+    if(v.kind==Kind::Music) return musicHit(v,x,y);
+    if(v.kind==Kind::Weather) return v.weather.valid?WeatherDetail:None;
+    if(v.kind==Kind::System||v.kind==Kind::Battery) return None;
     if(v.kind==Kind::Clock) return v.countdown?timerHit(v,x,y):ToggleClock;
     if(v.kind==Kind::Calendar){
         if(inside(monthLabel,x,y)) return Today;
@@ -311,8 +349,7 @@ void paint(luma::Renderer& renderer,const State& state,const View& view,
     dc->BeginDraw();
     dc->SetTransform(base);
     try {
-        const bool sliding=stack.previous&&stack.progress<1;
-        if(!sliding)art.contents(state);
+        if(!stack.previous)art.contents(state);
         else{
             // Push the fixed mask before moving the content. The underlying
             // refracted glass, pager and edit controls never ride the slide.
@@ -332,21 +369,25 @@ void paint(luma::Renderer& renderer,const State& state,const View& view,
                 dc->SetTransform(base);
                 dc->PopLayer();
             };
-            {
-                Art outgoing(resources,dc,*stack.previous);
-                const float t=std::clamp(stack.progress,0.f,1.f);
-                const float p=t*t*(3-2*t),q=1-p;
-                const float travel=stack.direction<0?-float(side):float(side);
-                // The old page recedes slightly, travelling a shorter distance
-                // than the nearer page. Fade each page as one composited unit.
-                layer(outgoing,-travel*.94f*p,1-.1f*p,1-p*p);
-                layer(art,travel*q,1-.035f*q,1-q*q);
+            // Use the same depth curve in both directions. Reversing a
+            // gesture swaps which view is live without a size/opacity jump.
+            auto drawPage=[&](Art& page,float offset){
+                const float depth=std::min(1.f,std::abs(offset));
+                const float z=depth*depth*(3.f-2.f*depth);
+                layer(page,side*offset*(1.f-.07f*z),1.f-.136f*z,1.f-z*.60f-depth*depth*.40f);
+            };
+            for(const auto& snapshot:stack.previous->leaving){
+                Art outgoing(resources,dc,snapshot.view);
+                drawPage(outgoing,snapshot.position(stack.progress));
             }
+            drawPage(art,stack.previous->position());
         }
         art.pageDots(stack,w,std::clamp(stack.hover,0.f,1.f));
         if(view.editing){
             // Use the swap chain's transparent margin for edit controls.
-            // Nothing is composited over the actual widget contents.
+            // Hold the buttons on their hit targets while the glass breathes.
+            if(stack.editScale>0)dc->SetTransform(D2D1::Matrix3x2F(
+                stack.editScale,0,0,stack.editScale,stack.editPad,stack.editPad));
             const ColorF face(view.contrast?art.opposite:ColorF(0xf7f8fc,.98f));
             const ColorF ink(view.contrast?art.ink:ColorF(0x1c2331));
             auto badge=[&](float x,float y,float span){

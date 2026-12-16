@@ -6,6 +6,7 @@
 #include "WidgetArt.h"
 #include "Weather.h"
 #include "Music.h"
+#include "Personal.h"
 #include "EditGrid.h"
 #include "Library.h"
 #include "Elastic.h"
@@ -37,12 +38,14 @@ enum Command:int {
     ShowCard=200,Show=203,ToggleAll=204,Reset,Lock,Refresh,
     ShowWeather=208,ChooseCity,ClearCity,UpdateWeather,WeatherInfo,
     ShowMusic=213,MusicOptions,MusicOnline,TaskTint=216,
-    ShowDevices=239,EditDesktop=240,HideCard,ChangeWidth,UndoLayout,WeatherSettings,Ink=300,Size=400
+    ShowDevices=239,EditDesktop=240,HideCard,ChangeWidth,UndoLayout,WeatherSettings,
+    ShowShelf=246,ShowPhotos,ShowNote,Ink=300,Size=400
 };
 constexpr int showCommand(int id){return id==4?ShowMusic:id==3?ShowWeather:ShowCard+id;}
 constexpr wchar_t windowClass[]=L"LumaWidgets.Card";
-constexpr const wchar_t* names[]={L"LumaWidgets.Clock",L"LumaWidgets.Calendar",L"LumaWidgets.Tasks",L"LumaWidgets.Weather",L"LumaWidgets.Music",L"LumaWidgets.System",L"LumaWidgets.Battery"};
-constexpr const wchar_t* labels[]={L"时钟",L"日历",L"提醒事项",L"天气",L"网易云音乐",L"系统状态",L"电池"};
+constexpr const wchar_t* names[]={L"LumaWidgets.Clock",L"LumaWidgets.Calendar",L"LumaWidgets.Tasks",L"LumaWidgets.Weather",L"LumaWidgets.Music",L"LumaWidgets.System",L"LumaWidgets.Battery",L"LumaWidgets.Shelf",L"LumaWidgets.Photos",L"LumaWidgets.Note"};
+constexpr const wchar_t* labels[]={L"时钟",L"日历",L"提醒事项",L"天气",L"网易云音乐",L"系统状态",L"电池",L"文件暂存架",L"照片",L"快速便签"};
+static_assert(std::size(names)==kindCount&&std::size(labels)==kindCount);
 struct App;
 struct Card {
     App* app{};
@@ -50,6 +53,8 @@ struct Card {
     int index{}; // Position in App::cards and State::slot
     WeatherController weather;
     Elastic elastic;
+    Reveal reveal;
+    void appear(bool replacement=false);
     DepthMotion depth;
     WeatherLayer climate;
     Condensation condensation;
@@ -77,13 +82,19 @@ struct Card {
     int wheel=0;
     StackTiming timing;
     ULONGLONG keepLoadUntil=0;
-    std::unique_ptr<View> previousPage;
+    std::unique_ptr<PageTurn> previousPage;
     ULONGLONG slideStarted=0;
     int slideDirection=1;
     HWND retiring{};
     HWND edit{};
     HFONT editFont{};
+    std::shared_ptr<Card*> dropRegistration;
+    void beginNote();
+    void layoutNote();
+    void readNote();
+    void finishNote(bool accept,bool restore);
     bool composing=false;
+    std::wstring taskDraft; // Never written to the saved task list on Escape.
     void beginEntry(int index,HWND owner);
     void layoutEntry();
     void readEntry();
@@ -176,6 +187,12 @@ struct App {
     void deleteProfile(int index);
     bool visibleKind(Kind kind) const;
     MusicController music;
+    PersonalController personal;
+    void choosePhotoFolder(HWND owner);
+    void clearPhotoFolder();
+    std::wstring photoFolder()const{return personal.folder;}
+    void clearShelf();
+    int shelfCount()const{return int(personal.shelf.files.size());}
     std::map<HMONITOR,std::unique_ptr<luma::Backdrop>> backgrounds;
     UINT taskbar=RegisterWindowMessageW(L"TaskbarCreated");
     bool test=false,preview=false,awake=false,modal=false,locked=false,raised=false;
@@ -190,6 +207,9 @@ struct App {
     void setZoom(int percent);
     bool resolveOverlaps(bool persist);
     void setWide(Kind kind,bool wideCard);
+    int ensurePersonal(Kind kind);
+    void togglePersonal(Kind kind,HWND owner=nullptr);
+    void setAccessoryPower(bool enabled);
     void clock();
     Countdown countdown;
     void countdownAction(int action,int draft=-1);

@@ -9,14 +9,19 @@
 #include "../music/Model.h"
 #include "Telemetry.h"
 #include "Countdown.h"
+#include "PersonalModel.h"
+#include "DetailMotion.h"
+#include <optional>
 
 namespace widgets {
-enum class Kind : int { Clock=0, Calendar=1, Tasks=2, Weather=3, Music=4, System=5, Battery=6 };
+enum class Kind : int { Clock=0, Calendar=1, Tasks=2, Weather=3, Music=4, System=5, Battery=6,
+                        Shelf=7, Photos=8, Note=9 };
 // Five legacy slots have a fixed position in widgets.dat. New kinds are
 // optional instances, so an upgrade does not add or reshuffle desktop cards.
-inline constexpr int cardCount=5,kindCount=7;
+inline constexpr int cardCount=5,kindCount=10;
+inline constexpr bool personalKind(Kind kind){return kind>=Kind::Shelf&&kind<=Kind::Note;}
 inline constexpr bool resizable(Kind kind){return kind!=Kind::Clock&&kind!=Kind::Music;}
-inline constexpr int maxCards=24, maxProfiles=12, maxProfileName=24;
+inline constexpr int maxCards=27, maxProfiles=12, maxProfileName=24;
 struct MusicView {
     luma::Track track;
     std::shared_ptr<const luma::Lines> lyrics;
@@ -33,6 +38,15 @@ struct WeatherView {
     bool day=true, valid=false, loading=false;
     std::wstring error;
     std::array<WeatherHour,6> hours{};
+    // Minutes in the forecast city's clock, never the Windows time zone.
+    int localMinute=-1,sunrise=-1,sunset=-1;
+    ULONGLONG sampledAt=0;
+    std::optional<int> feelsLike,humidity,windKph;
+    bool hasSunTimes()const{return localMinute>=0 && sunrise>=0 && sunset>sunrise && sunset<1440;}
+    float cityMinute(ULONGLONG now)const{
+        const auto elapsed=sampledAt && now>sampledAt ? now-sampledAt : 0;
+        return localMinute<0 ? -1.f : float((localMinute*60000ULL+elapsed)%86400000)/60000.f;
+    }
 };
 inline constexpr int side=168, gap=14, wide=side*2+gap;
 inline constexpr int minZoom=75, maxZoom=130;
@@ -111,6 +125,7 @@ struct State {
     bool digital=false;
     bool locked=false;
     bool musicOnline=false;
+    bool musicCover=false; // False prioritizes lyrics. Independent of lookup and saved layouts.
     int taskTint=0;
     std::vector<SpecialDate> dates;
     std::array<bool,cardCount> doubleWidth=defaultWidths;
@@ -118,7 +133,10 @@ struct State {
     std::vector<Profile> profiles;
     std::vector<Stack> stacks;
     bool desktopHidden=false; // Layouts retain their individual visible slots while hidden.
-    static constexpr std::array<int,kindCount> inheritStyle{-1,-1,-1,-1,-1,-1,-1};
+    bool accessoryPower=false;
+    static constexpr auto inheritStyle=[]{
+        std::array<int,kindCount> values{};values.fill(-1);return values;
+    }();
     std::array<int,kindCount> tileGlass=inheritStyle; // Per Kind, -1 inherits the shared material.
     std::array<int,kindCount> tileInk=inheritStyle;   // Per Kind, -1 inherits inkMode.
     Profile capture(const std::wstring& name) const {
@@ -153,6 +171,10 @@ struct State {
     Kind kindAt(int index) const {
         return index<cardCount?Kind(index):extras.at(index-cardCount).kind;
     }
+    int indexOf(Kind kind) const {
+        for(int i=0;i<cardCount+int(extras.size());++i)if(kindAt(i)==kind)return i;
+        return -1;
+    }
     bool wideAt(int index) const {
         return index<cardCount?isWide(Kind(index)):extras.at(index-cardCount).wideCard;
     }
@@ -168,7 +190,10 @@ struct State {
         return false;
     }
     bool isWide(Kind kind) const {
-        if(int(kind)>=cardCount)return kind==Kind::System;
+        if(int(kind)>=cardCount){
+            const int slotIndex=indexOf(kind);
+            return slotIndex<0?kind==Kind::System||kind==Kind::Shelf:wideAt(slotIndex);
+        }
         return kind==Kind::Music||(kind!=Kind::Clock&&doubleWidth[int(kind)]);
     }
 };
@@ -200,7 +225,10 @@ inline bool acceptsStack(const State& state,const std::vector<int>& members){
     // extra slot follows the weather pages, whose IDs must remain stable.
     if(members.size()==3&&first==0&&second==7){
         const int timer=members[2];
-        return timer==cardCount+int(state.extras.size())-1&&
+        // Optional standalone cards may have been added before or after the timer.
+        for(int i=timer+1;i<cardCount+int(state.extras.size());++i)
+            if(!personalKind(state.kindAt(i)))return false;
+        return timer>7&&
                b==Kind::Clock&&state.kindAt(timer)==Kind::Clock&&
                !state.digitalAt(first)&&state.digitalAt(second)&&!state.digitalAt(timer);
     }
@@ -228,6 +256,8 @@ struct View {
     bool countdown=false;
     TimerFace timer;
     int timerDraft=-1; // Local time picker. A negative value shows the dial.
+    int lastDraft=300;
+    DetailMotion detail;
     TelemetryView telemetry;
     WeatherView weather;
     MusicView music;
@@ -238,12 +268,13 @@ struct View {
     bool light=false; // light background, draw dark ink
     int firstTask=0;
     TaskEntry entry;
+    PersonalView personal;
     std::vector<TaskEffect> effects;
     float hover=0,pressure=0;
 };
 // Task actions are indices into State::tasks; add=1000. Calendar prev/next/today=1001..3. Clock toggle=1004.
 enum Action : int { None=-1, Add=1000, Previous, Next, Today, ToggleClock,
-                    MusicPrev, MusicPlay, MusicNext, MusicLyrics, TaskSave, TaskCancel,
+                    MusicPrev, MusicPlay, MusicNext, MusicLyrics, MusicCover, WeatherDetail, TaskSave, TaskCancel,
                     TimerToggle, TimerReset, TimerHourUp, TimerMinuteUp, TimerSecondUp,
                     TimerHourDown, TimerMinuteDown, TimerSecondDown, TimerLast=TimerSecondDown, EditTaskBase=2000 };
 } // widgets

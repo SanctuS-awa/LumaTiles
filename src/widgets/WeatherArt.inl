@@ -188,9 +188,17 @@ void Art::weather(){
         drawText(glyphs.Get(),Point2F(x,y-40.f),size,color);
         return x;
     };
+    const float detail=v.detail.value();
     auto city=[&](std::wstring_view name,float x,float y,float end){
-        auto glyphs=resources.layout({Font::City,18.f,true},name,end-x);
-        drawText(glyphs.Get(),Point2F(x,y-40.f),18,ink);
+        const float room=end-x-(data.valid?16.f:0.f);
+        auto glyphs=resources.layout({Font::City,17.f,true},name,room);
+        drawText(glyphs.Get(),Point2F(x,y-40.f),17,ink);
+        if(!data.valid)return;
+        const float cx=x+std::min(widthOf(glyphs.Get()),room)+10.f;
+        const float dy=(1.f-2.f*detail)*1.9f;
+        const auto hint=alpha(ink,v.contrast?1.f:.7f);
+        stroke({cx-3.7f,y-dy},{cx,y+dy},1.55f,hint);
+        stroke({cx,y+dy},{cx+3.7f,y-dy},1.55f,hint);
     };
 
     // Both sizes keep the city and current reading. Use the condition line
@@ -212,6 +220,8 @@ void Art::weather(){
         return;
     }
 
+    const float minute=data.cityMinute(GetTickCount64());
+    const bool daylight=data.hasSunTimes() ? minute>=data.sunrise && minute<data.sunset : data.day;
     auto summary=[&](float x,float y,float room){
         if(!data.error.empty())
             label(data.error+L" · 上次预报",Font::Item,12,x,y,room,subtle,true);
@@ -221,23 +231,48 @@ void Art::weather(){
             label(condition(data.code),Font::Chinese,14,x,y,room,subtle,true);
     };
     const auto range=L"最高 "+std::to_wstring(data.high)+L"°  最低 "+std::to_wstring(data.low)+L"°";
+    focus(WeatherDetail,RectF(6,6,right+12,162),22);
+    const auto metric=[](std::optional<int> reading,PCWSTR unit)->std::wstring{
+        return reading?std::to_wstring(*reading)+unit:L"—";
+    };
+    const auto time=[](int minutes){return pairDigits(minutes/60)+L":"+pairDigits(minutes%60);};
+    constexpr PCWSTR names[]={L"体感",L"湿度",L"风速"};
+    const auto readings=[&]{return std::array<std::wstring,3>{
+        metric(data.feelsLike,L"°"),metric(data.humidity,L"%"),metric(data.windKph,L" km/h")};};
+    const float normal=std::max(0.f,1.f-detail*1.65f);
+    const float extra=std::max(0.f,1.f-(1.f-detail)*1.65f);
     if(!v.wideCard){
         // On the square, give the reading and symbol their own row. Even
         // subzero temperatures must leave a clear gutter before the icon.
         city(data.city,left,27,right);
-        const auto reading=std::to_wstring(data.temp)+L"°";
-        const auto run=resources.layout({Font::Numeral,47.f,true},reading,right-left);
-        const float size=47.f*std::min(1.f,82.f/std::max(1.f,widthOf(run.Get())));
-        label(reading,Font::Numeral,size,left-2,68,86,ink,true);
-        icons.icon(data.code,data.day,128,69,data.code==3?48.f:43.f);
-        summary(left,111,right-left);
-        label(range,Font::Chinese,12.5f,left,138,right-left,subtle,true);
+        detailLayer(*this,normal,{84,40},1.f-.08f*detail,-11*detail,[&]{
+            WeatherSymbols compact(*this);
+            const auto reading=std::to_wstring(data.temp)+L"°";
+            const auto run=resources.layout({Font::Numeral,47.f,true},reading,right-left);
+            const float size=47.f*std::min(1.f,82.f/std::max(1.f,widthOf(run.Get())));
+            label(reading,Font::Numeral,size,left-2,68,86,ink,true);
+            compact.icon(data.code,daylight,128,69,data.code==3?48.f:43.f);
+            summary(left,111,right-left);
+            label(range,Font::Chinese,12.5f,left,138,right-left,subtle,true);
+        });
+        detailLayer(*this,extra,{84,40},.90f+.10f*detail,17*(1-detail),[&]{
+            const auto values=readings();
+            for(int i=0;i<3;++i){
+                const float y=data.hasSunTimes()?57.f+26*i:62.f+32*i;
+                label(names[i],Font::Chinese,13,left,y,48,subtle,true);
+                trailing(values[i],Font::Time,16,right,y,ink);
+            }
+            if(data.hasSunTimes()){
+                label(L"↑ "+time(data.sunrise),Font::Numeral,13,left,138,64,subtle,true);
+                trailing(L"↓ "+time(data.sunset),Font::Numeral,13,right,138,subtle);
+            }
+        });
         return;
     }
 
     // Current conditions form a single line of sight: symbol, place, reading.
     // Measure the signed temperature first so long names cannot touch it.
-    icons.icon(data.code,data.day,44,43,data.code==3?55.f:50.f);
+    icons.icon(data.code,daylight,44,43,data.code==3?55.f:50.f);
     const float unit=trailing(L"°C",Font::Time,16,right,24,ink);
     const float number=trailing(std::to_wstring(data.temp),Font::Numeral,39,unit-2,30,ink);
     city(data.city,82,29,number-12);
@@ -246,15 +281,45 @@ void Art::weather(){
 
     // The future hours are six equal columns, using the city's local day.
     // Use spacing instead of a rule through the glass to separate the groups.
-    const float pitch=(right-left)/6;
-    int last=-1;
-    for(int i=0;i<6;++i){
-        const auto& h=data.hours[i];
-        const float x=left+(i+.5f)*pitch;
-        const auto when=(h.hour<last?L"明日":L"")+std::to_wstring(h.hour)+L"时";
-        label(when,Font::Chinese,11.5f,x,90,pitch,subtle);
-        icons.icon(h.code,h.day,x,115,24);
-        label(std::to_wstring(h.temp)+L"°",Font::Time,15,x,141,pitch,ink);
-        last=h.hour;
-    }
+    detailLayer(*this,normal,{175,76},1.f-.08f*detail,-12*detail,[&]{
+        WeatherSymbols hourIcons(*this);
+        const float pitch=(right-left)/6;
+        int last=minute<0 ? -1 : int(minute/60);
+        for(int i=0;i<6;++i){
+            const auto& h=data.hours[i];
+            const float x=left+(i+.5f)*pitch;
+            const auto when=(h.hour<last?L"明日":L"")+std::to_wstring(h.hour)+L"时";
+            label(when,Font::Chinese,11.5f,x,90,pitch,subtle);
+            hourIcons.icon(h.code,h.day,x,115,24);
+            label(std::to_wstring(h.temp)+L"°",Font::Time,15,x,141,pitch,ink);
+            last=h.hour;
+        }
+    });
+    detailLayer(*this,extra,{175,76},.93f+.07f*detail,18*(1-detail),[&]{
+        const auto values=readings();
+        const float pitch=(right-left-(data.hasSunTimes()?111.f:0.f))/3.f;
+        for(int i=0;i<3;++i){
+            const float x=left+(i+.5f)*pitch;
+            label(names[i],Font::Chinese,12,x,96,pitch,subtle);
+            label(values[i],Font::Time,i==2?14.f:20.f,x,127,pitch,ink);
+        }
+        if(!data.hasSunTimes())return;
+        // Sun position is in the selected city's local clock, exactly like
+        // the lighting pass. At night leave the trajectory unlit.
+        auto solar=[&](float fraction){
+            return Point2F(right-88+72*fraction,121-28*std::sin(3.14159265f*fraction));
+        };
+        const float position=(minute-data.sunrise)/(data.sunset-data.sunrise);
+        const auto sun=v.contrast?ink:ColorF(v.light?0xbc5800:0xffcd56);
+        for(int i=1;i<=32;++i){
+            const auto col=daylight&&i<=32*position?sun:alpha(ink,.52f);
+            dc->DrawLine(solar((i-1)/32.f),solar(i/32.f),brush(col),1.8f);
+        }
+        if(daylight)disk(solar(position),5.f,sun);
+        for(int i=0;i<=1;++i){
+            auto p=solar(float(i));
+            disk(p,2.2f,ink);
+            label(time(i?data.sunset:data.sunrise),Font::Time,12.5f,p.x,139,50,subtle);
+        }
+    });
 }

@@ -26,7 +26,11 @@ void App::preferences(){
 void App::resetGraphics(luma::Renderer& renderer){
     if(awake)++rebuilds;
     backgrounds.clear();
-    for(auto& c:cards)c.gpu.reset();
+    for(auto& c:cards){
+        if(auto& image=c.view.personal.photo)image->texture.reset();
+        if(auto& image=c.view.personal.previous)image->texture.reset();
+        c.gpu.reset();
+    }
     for(auto& c:cards){
         c.gpu=std::make_unique<luma::Renderer>(c.hwnd,false,&renderer);
         c.dirty=true;
@@ -42,11 +46,12 @@ void App::refreshAll(bool reload,int resizing){
     for(auto& c:cards)if(state.slot(c.index).placed&&c.index!=resizing)c.place();
     if(resizing>=0&&state.slot(resizing).placed)cards[resizing].place(true);
     for(auto& c:cards)if(!state.slot(c.index).placed)c.place();
-    if(reload)resolveOverlaps(false);
+    if(!preview)resolveOverlaps(false);
     const HWND after=preview?HWND_TOP:luma::desktop::anchor();
     for(auto& c:cards){
         if(state.desktopHidden || !state.slot(c.index).visible || locked || c.monitor==fullscreen){
             c.elastic.reset();
+            c.reveal.reset();
             c.depth.reset();
             c.condensation.reset();
             if(c.edit)c.finishEntry(true,false);
@@ -63,6 +68,7 @@ void App::refreshAll(bool reload,int resizing){
     clock();
     for(auto& c:cards)if(c.view.kind==Kind::Weather)c.weather.sync(*this);
     music.sync(*this);
+    personal.syncPhotos(*this);
     ambient(true);
     scheduleStacks();
 }
@@ -82,11 +88,47 @@ void App::setZoom(int percent){
     rememberLayout(prior);
     save();
 }
-void App::setWide(Kind kind,bool wideCard){
-    if(!resizable(kind)||int(kind)>=int(cards.size()))return;
-    if(!awake||modal||locked||state.wideAt(int(kind))==wideCard)return;
+int App::ensurePersonal(Kind kind){
+    if(!personalKind(kind)||!awake||modal||locked)return -1;
+    const int existing=state.indexOf(kind);
+    if(existing>=0)return existing;
+    if(cards.size()>=maxCards)return -1;
+    const int index=int(cards.size());
+    state.extras.push_back({kind,Slot{false},kind==Kind::Shelf});
+    try{createCard(index,kind);}
+    catch(...){
+        state.extras.pop_back();
+        warn(L"无法创建小组件，请稍后重试。");
+        return -1;
+    }
+    return index;
+}
+void App::togglePersonal(Kind kind,HWND owner){
     const auto prior=state.capture(L"");
-    const int index=activeCard(int(kind));
+    const int index=ensurePersonal(kind);
+    if(index>=0)toggleGroup(index,owner,&prior);
+}
+void App::setAccessoryPower(bool enabled){
+    if(!awake||modal||locked||state.accessoryPower==enabled)return;
+    state.accessoryPower=enabled;
+    // A preview may use the hidden battery page. Discard its last reading
+    // immediately when the user switches off peripheral information.
+    if(!enabled)for(auto& card:cards){
+        card.view.telemetry.accessories.clear();
+        if(card.previousPage)for(auto& layer:card.previousPage->leaving)
+            layer.view.telemetry.accessories.clear();
+        if(card.view.kind==Kind::Battery)card.dirty=true;
+    }
+    nextSample=0;
+    ambient(true);
+    save();
+}
+void App::setWide(Kind kind,bool wideCard){
+    if(!resizable(kind)||!awake||modal||locked||state.isWide(kind)==wideCard)return;
+    const int slotId=personalKind(kind)?ensurePersonal(kind):state.indexOf(kind);
+    if(slotId<0||slotId>=int(cards.size()))return;
+    const auto prior=state.capture(L"");
+    const int index=activeCard(slotId);
     resizeStack(index,wideCard);
     cards[index].view.hovered=None;
     cards[index].over=false;
@@ -142,6 +184,7 @@ void App::setDesktopHidden(bool hidden){
     if(hidden)raised=false;
     state.desktopHidden=hidden;
     refreshAll(false);
+    if(!hidden)for(auto& c:cards)c.appear();
     save();
 }
 void App::raise(HWND below){
@@ -267,6 +310,7 @@ void App::mount(HWND host,const fs::path& directory,luma::Renderer& renderer,boo
     weatherEpoch=GetTickCount64();
     dock=host;folder=directory;test=isolatedTest;preview=proof;
     const bool loaded=loadState(folder,state);
+    personal.load(*this);
     bool persist=false;
     // Only the isolated optical test harness can load a free-form fixture
     // (e.g. fourteen weather surfaces in the same render comparison).
@@ -323,6 +367,7 @@ void App::stop(){
     if(editing||library.hwnd)endEditing(false);
     if(awake)report(L"widgets-end.txt");
     music.stop(*this);
+    personal.stop(*this);
     if(awake){
         // Rebase on current UTC after a wall-clock change during this session.
         if(!preview&&countdown.face(GetTickCount64()).phase==TimerPhase::Running)
@@ -335,7 +380,8 @@ void App::stop(){
     if(events){UnhookWinEvent(events);events=nullptr;}
     backgrounds.clear();
     for(auto& c:cards){
-        if(c.edit)c.finishEntry(false,false);
+        if(c.edit)c.finishEntry(c.view.kind==Kind::Note,false);
+        releasePersonal(c);
         c.gpu.reset();
         if(c.hwnd){DestroyWindow(c.hwnd);c.hwnd=nullptr;}
     }

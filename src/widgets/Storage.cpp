@@ -27,7 +27,10 @@ constexpr uint32_t splitVersion = 0x09574d4c; // LMW + version 9, optional stack
 constexpr uint32_t removalVersion = 0x0a574d4c; // LMW + version 10, per-page removals in each layout
 constexpr uint32_t desktopVersion = 0x0b574d4c; // LMW + version 11, desktop visibility, tile styles and timer page
 constexpr int legacyMaxCards = 23;
-static_assert(kindCount==7); // v11 stores seven pairs of signed style overrides.
+constexpr uint32_t personalVersion = 0x0c574d4c; // LMW + version 12, three standalone tiles and accessory power
+constexpr uint32_t musicLayoutVersion = 0x0d574d4c; // LMW + version 13, persistent album layout
+constexpr int desktopKinds=7,desktopCards=24;
+static_assert(kindCount==10);
 static_assert(maxCards < 32);
 constexpr Kind adjustable[] = {Kind::Calendar,Kind::Tasks,Kind::Weather};
 constexpr size_t musicSlot = static_cast<size_t>(Kind::Music);
@@ -88,8 +91,13 @@ bool validLayout(const auto& s) {
     if (s.doubleWidth[int(Kind::Clock)] || !s.doubleWidth[int(Kind::Music)]) return false;
     if (!validLocation(s) || s.extras.size() > maxCards-cardCount) return false;
     for (const auto& place : s.slots) if (!validSlot(place)) return false;
+    std::array<bool,kindCount> standalone{};
     for (const auto& item : s.extras) {
         if (int(item.kind) < 0 || int(item.kind) >= kindCount) return false;
+        if (personalKind(item.kind)) {
+            if (standalone[int(item.kind)]) return false;
+            standalone[int(item.kind)] = true;
+        }
         if ((item.kind == Kind::Clock && item.wideCard) ||
             (item.kind == Kind::Music && !item.wideCard)) return false;
         if (!validSlot(item.slot) || !validLocation(item)) return false;
@@ -158,7 +166,10 @@ Bytes encode(const State& s) {
     uint32_t stackFormat = s.desktopHidden || s.tileGlass != State::inheritStyle ||
                            s.tileInk != State::inheritStyle ? desktopVersion : 0;
     auto checkStacks = [&](const auto& layout) {
-        if (layout.extras.size() > legacyMaxCards-cardCount) stackFormat = desktopVersion;
+        if (layout.extras.size() > legacyMaxCards-cardCount) stackFormat = std::max(stackFormat,desktopVersion);
+        if (layout.extras.size() > desktopCards-cardCount ||
+            std::any_of(layout.extras.begin(),layout.extras.end(),[](const Extra& e){return personalKind(e.kind);}))
+            stackFormat = personalVersion;
         for (const auto& group : layout.stacks) {
             const auto required = group.hasCountdown() ? desktopVersion : group.removed ? removalVersion :
                 (!group.enabled || !group.separated.empty()) ? splitVersion : stackVersion;
@@ -167,7 +178,11 @@ Bytes encode(const State& s) {
     };
     checkStacks(s);
     for (const auto& p : s.profiles) checkStacks(p);
-    // Keep v2-v10 readable by previous releases whenever no fields would be lost.
+    if (s.accessoryPower) stackFormat = personalVersion;
+    for(int i=desktopKinds;i<kindCount;++i)
+        if(s.tileInk[i]>=0 || s.tileGlass[i]>=0)stackFormat=personalVersion;
+    if(s.musicCover)stackFormat=musicLayoutVersion;
+    // Keep v2-v12 readable by previous releases whenever no fields would be lost.
     const auto& music = s.slots[musicSlot];
     const bool anyVisible = std::any_of(s.slots.begin(), s.slots.begin() + musicSlot,
                                         [](const Slot& slot){return slot.visible;});
@@ -226,10 +241,12 @@ Bytes encode(const State& s) {
     }
     if (stackFormat >= desktopVersion) {
         put(uint8_t(s.desktopHidden));
-        for (int i=0; i<kindCount; ++i) {
+        for (int i=0; i<(stackFormat>=personalVersion?kindCount:desktopKinds); ++i) {
             put(int8_t(s.tileGlass[i]));
             put(int8_t(s.tileInk[i]));
         }
+        if(stackFormat>=personalVersion)put(uint8_t(s.accessoryPower));
+        if(stackFormat>=musicLayoutVersion)put(uint8_t(s.musicCover));
     }
     put(checksum(result));
     return result;
@@ -268,9 +285,9 @@ bool decode(std::span<const BYTE> bytes, State& state) {
     };
     uint32_t version{};
     auto extras = [&](std::vector<Extra>& items) {
-        const int limit = version == layoutVersion ? cardCount : kindCount;
+        const int limit = version == layoutVersion ? cardCount : version>=personalVersion?kindCount:desktopKinds;
         uint8_t n;
-        if (!get(n) || n > (version >= desktopVersion ? maxCards : legacyMaxCards)-cardCount) return false;
+        if (!get(n) || n > (version>=personalVersion?maxCards:version>=desktopVersion?desktopCards:legacyMaxCards)-cardCount) return false;
         items.resize(n);
         for (auto& item : items) {
             uint8_t kind;
@@ -283,7 +300,8 @@ bool decode(std::span<const BYTE> bytes, State& state) {
     State s;
     uint8_t zoom, inkMode;
     uint16_t count;
-    if (!get(version) || (version != desktopVersion && version != removalVersion && version != splitVersion &&
+    if (!get(version) || (version != musicLayoutVersion && version != personalVersion &&
+                         version != desktopVersion && version != removalVersion && version != splitVersion &&
                          version != stackVersion && version != telemetryVersion &&
                          version != layoutVersion && version != dateVersion &&
                          version != tintVersion && version != musicVersion &&
@@ -371,13 +389,15 @@ bool decode(std::span<const BYTE> bytes, State& state) {
     }
     if (version >= desktopVersion) {
         if (!flag(s.desktopHidden)) return false;
-        for (int i=0; i<kindCount; ++i) {
+        for (int i=0; i<(version>=personalVersion?kindCount:desktopKinds); ++i) {
             int8_t glass, ink;
             if (!get(glass) || !get(ink)) return false;
             s.tileGlass[i] = glass;
             s.tileInk[i] = ink;
         }
     }
+    if(version>=personalVersion&&!flag(s.accessoryPower))return false;
+    if(version>=musicLayoutVersion&&!flag(s.musicCover))return false;
     if (!bytes.empty() || !valid(s)) return false;
     state = std::move(s);
     return true;

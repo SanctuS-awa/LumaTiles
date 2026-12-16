@@ -9,10 +9,10 @@ cbuffer Frame : register(b0) {
     float2 uvOrigin, uvScale;
     float2 texels; float adaptive, diagnostic;
     float opaqueScene, fallback, lift, hasContact;
-    float continuousCorner, highContrast, spare1, spare2;
+    float continuousCorner, highContrast, inkTone, spare2;
     float2 dragVelocity, joinAxis;
     float joinCentre, joinHalf, joinReach, joinAmount;
-    float rainTime, rainAmount, rainSeed, rainPad;
+    float rainTime, rainAmount, rainSeed, solarArc;
     float weatherKind, weatherStrength, weatherDay, weatherPad;
     float4 wipes[12];
     float4 wipeWeights[3];
@@ -148,7 +148,15 @@ float4 BackdropPS(float4 position:SV_POSITION):SV_TARGET {
     float blocked=(acos(t)-t*sqrt(max(0.,1.-t*t)))/3.141593;
     float alpha=blocked*(.205+detail*.14)+.04*exp(-d/(.05*span));
     alpha*=openEdge;
-    if(opaqueScene>.5) return float4(source.SampleLevel(filtered,screenUV(position.xy),0).rgb*(1.-alpha),1.);
+    // -1 composites the wallpaper in the settings preview without making
+    // the surface eligible for the lab's readback path.
+    if(abs(opaqueScene)>.5){
+        float2 uv=screenUV(position.xy);
+        // A centred preview of an edge-aligned card can extend beyond its
+        // monitor. Reflect just the extra backdrop instead of stretching it.
+        if(opaqueScene<0.) uv=1.-abs(2.*frac(uv*.5)-1.);
+        return float4(source.SampleLevel(filtered,uv,0).rgb*(1.-alpha),1.);
+    }
     // Keep the physical shadow intact except for its last samples where a
     // tight, transparent host window would otherwise clip the penumbra.
     float2 available=max(1.,(viewport-aperture)*.5);
@@ -311,7 +319,20 @@ float4 GlassPS(Out v):SV_TARGET {
     float strip=pow(saturate(1.-abs(r.z-.24)),6.)*(.34+1.9*max(0.,facing));
     float3 frontLight=room+keyPower*focus+side*focus*max(-r.z,0.)+strip*focus;
     float3 rearLight=(sky+side*focus)*exp(-2.*absorb);
-    float3 color=body*direct+returned*(total-direct)+reflection*(front*frontLight+rear*rearLight);
+    // Retain both refractions. Only damp the reflected strip in the reading
+    // surface, leaving the optical lab and the application dock unchanged.
+    float readingSurface=abs(inkTone);
+    float3 color=body*direct+returned*(total-direct)+reflection*(1.-.22*readingSurface)*(front*frontLight+rear*rearLight);
     color=atmosphereGlass(color,v.pos.xy);
+    // Compress highlights under white type, lift shadows under dark type.
+    // Use the actual refracted pixel, feathered away from the glass lip.
+    // The response is monotonic so a bright flower keeps its shape.
+    if(readingSurface>0.){
+        float mask=smoothstep(.018,.099,depth/span);
+        float light=max(0.,dot(color,luma));
+        float3 protectedColor=inkTone>0.?color/(1.+light*2.8):
+            color+max(0.,.27-light*.54).xxx;
+        color=lerp(color,protectedColor,mask);
+    }
     return float4(encode(color)*alpha,alpha);
 }

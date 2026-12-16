@@ -10,9 +10,56 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#include <future>
+#include <cfgmgr32.h>
+#include <initguid.h>
+#include <devpkey.h>
 
 namespace widgets {
 namespace telemetry_detail {
+std::vector<Accessory> readAccessories(){
+    // Read only documented PnP state and already-published Bluetooth device
+    // properties. No pairing, discovery, GATT sessions or radio wake-ups.
+    constexpr DEVPROPKEY level={{0x104ea319,0x6ee2,0x4701,{0xbd,0x47,0x8d,0xdb,0xf4,0x25,0xbb,0xe5}},2};
+    std::vector<Accessory> result;
+    std::vector<GUID> containers;
+    constexpr ULONG flags=CM_GETIDLIST_FILTER_ENUMERATOR|CM_GETIDLIST_FILTER_PRESENT;
+    for(auto bus:{L"BTHLE",L"BTHENUM",L"BTHLEDEVICE"}){
+        ULONG size=0;
+        if(CM_Get_Device_ID_List_SizeW(&size,bus,flags)!=CR_SUCCESS||size<2||size>1024*1024)continue;
+        std::vector<wchar_t> ids(size+2);
+        if(CM_Get_Device_ID_ListW(bus,ids.data(),size,flags)!=CR_SUCCESS)continue;
+        for(auto p=ids.data();*p;p+=wcslen(p)+1){
+            DEVINST node{};
+            ULONG status=0,problem=0;
+            if(CM_Locate_DevNodeW(&node,p,CM_LOCATE_DEVNODE_NORMAL)!=CR_SUCCESS||
+               CM_Get_DevNode_Status(&status,&problem,node,0)!=CR_SUCCESS||
+               (status&(DN_DEVICE_DISCONNECTED|DN_HAS_PROBLEM))||!(status&DN_STARTED))continue;
+            auto property=[&](const DEVPROPKEY& key,DEVPROPTYPE expected,auto& out){
+                DEVPROPTYPE type{};
+                ULONG bytes=sizeof(out);
+                if(CM_Get_DevNode_PropertyW(node,&key,&type,reinterpret_cast<BYTE*>(&out),&bytes,0)!=CR_SUCCESS
+                   ||type!=expected)return false;
+                return type==DEVPROP_TYPE_STRING?bytes>2&&bytes<=sizeof(out):bytes==sizeof(out);
+            };
+            BYTE percent=255;
+            if(!property(level,DEVPROP_TYPE_BYTE,percent)||percent>100)continue;
+            GUID id{};
+            const bool keyed=property(DEVPKEY_Device_ContainerId,DEVPROP_TYPE_GUID,id)&&id!=GUID{};
+            if(keyed&&std::find(containers.begin(),containers.end(),id)!=containers.end())continue;
+            wchar_t name[256]{};
+            if(!property(DEVPKEY_Device_FriendlyName,DEVPROP_TYPE_STRING,name)&&
+               !property(DEVPKEY_NAME,DEVPROP_TYPE_STRING,name)&&
+               !property(DEVPKEY_Device_DeviceDesc,DEVPROP_TYPE_STRING,name))continue;
+            name[255]=0;
+            if(!*name)continue;
+            if(keyed)containers.push_back(id);
+            result.push_back({name,int(percent)});
+        }
+    }
+    std::stable_sort(result.begin(),result.end(),[](const auto& a,const auto& b){return a.percent<b.percent;});
+    return result;
+}
 int busyPercent(Times before,Times now){
     if(now.kernel<before.kernel||now.user<before.user||now.idle<before.idle)return -1;
     // GetSystemTimes includes idle time in kernel time.
@@ -214,9 +261,36 @@ struct Telemetry::Impl {
     }
 };
 
+struct Telemetry::Devices {
+    std::future<std::vector<Accessory>> reading;
+    std::uint64_t next=0;
+    bool discard=false;
+};
+void Telemetry::accessories(bool enabled,std::uint64_t now){
+    using namespace std::chrono_literals;
+    if(!enabled){
+        if(devices){devices->discard=true;devices->next=0;}
+        current.accessories.clear();
+        return;
+    }
+    if(!devices)devices=std::make_unique<Devices>();
+    auto& d=*devices;
+    try{
+        if(d.reading.valid()){
+            if(d.reading.wait_for(0s)!=std::future_status::ready)return;
+            auto data=d.reading.get();
+            if(!d.discard)current.accessories=std::move(data);
+        }
+        if(now<d.next)return;
+        d.next=now+30000;d.discard=false;
+        d.reading=std::async(std::launch::async,telemetry_detail::readAccessories);
+    }catch(...){current.accessories.clear();d.next=now+30000;}
+}
+
 Telemetry::Telemetry()=default;
 Telemetry::~Telemetry()=default;
 void Telemetry::stop(){
+    devices.reset();
     impl.reset();
     current={};
 }

@@ -37,13 +37,16 @@ void Card::moveTo(POINT p){
 }
 void Card::place(bool resizing){
     auto& slot=app->state.slot(index);
-    const auto previous=layout.rect(pos);
+    const auto previousLayout=layout;
+    const auto previous=previousLayout.rect(pos);
     const auto previousMonitor=monitor;
+    const bool wasWide=view.wideCard;
     locate(resolve(slot.monitor));
+    layout.wasTemporary=previousLayout.temporary;
     POINT p=!app->preview&&!slot.placed&&!app->state.stacks.empty()?
         layout.fixedPosition(index,app->state):layout.position(id,slot);
     const bool anchor=resizing&&slot.placed&&monitor==previousMonitor&&
-                      (slot.monitor.empty()||slot.monitor==info.szDevice);
+                      !previousLayout.preserveAnchor(slot,info.szDevice);
     if(anchor){
         // A card against an edge expands away from it. Avoid shifting a
         // carefully aligned row by normalizing its old width a second time.
@@ -61,6 +64,25 @@ void Card::place(bool resizing){
         if(anchor)layout.remember(p,slot,info.szDevice);
     }
     moveTo(p);
+    if(previousMonitor!=monitor)reveal.reset();
+    else if(wasWide!=view.wideCard&&slot.visible&&IsWindowVisible(hwnd)){
+        // Both a settings change and an edit badge resize arrive here.
+        // Use the edge retained by the actual, collision-resolved placement.
+        const auto current=layout.rect(pos);
+        reveal.resize(view.wideCard,std::abs(current.right-previous.right)<
+                                    std::abs(current.left-previous.left));
+    }
+}
+void Card::appear(bool replacement){
+    if(app->locked||app->state.desktopHidden||monitor==app->fullscreen||
+       !app->state.slot(index).visible||!IsWindowVisible(hwnd))return;
+    // A quick hide/show can interrupt a page turn or a minus press. Never
+    // reveal the outgoing page or resume that old contact on a fresh show.
+    previousPage.reset();
+    pose.motion.force={};
+    view.pressure=0;
+    reveal.appear(replacement);
+    dirty=true;
 }
 void Card::draw(){
     dirty=false;
@@ -68,6 +90,7 @@ void Card::draw(){
     float dt=std::clamp(duration<float>(start-last).count(),.0001f,moving?.045f:.009f);
     last=start;
     moving=pose.motion.tick(dt,app->glass.response,held,over||held,false,app->reduced);
+    if(view.kind==Kind::Photos)moving|=photoTransition(*this);
     if(!view.effects.empty()){
         auto now=GetTickCount64();
         std::erase_if(view.effects,[&](TaskEffect& effect){
@@ -99,6 +122,7 @@ void Card::draw(){
     const int ink=state.tileInk[id]<0?state.inkMode:state.tileInk[id];
     auto f=pose.snapshot(glass,layout.width(),layout.height(),bounds,true,!texture,shape);
     StackVisual stack{};
+    stack.editScale=layout.scale;stack.editPad=float(layout.pad);
     const int group=state.stackOf(index);
     if(group>=0){
         const auto& pages=state.stacks[group];
@@ -108,8 +132,10 @@ void Card::draw(){
         if(previousPage&&!app->reduced&&!app->contrast){
             const auto now=GetTickCount64();
             if(!slideStarted)slideStarted=now;
-            stack.progress=std::min(1.f,float(now-slideStarted)/270.f);
-            if(stack.progress<1.f){
+            const auto elapsed=now-slideStarted;
+            if(elapsed<Reveal::slideMs){
+                stack.progress=Reveal::slide(elapsed);
+                previousPage->progress=stack.progress;
                 stack.direction=slideDirection;
                 stack.previous=previousPage.get();
                 moving=true;
@@ -117,6 +143,9 @@ void Card::draw(){
         }
     }
     if(!stack.previous)previousPage.reset();
+    const bool removing=held&&view.pressed==HideCard&&view.hovered==HideCard;
+    moving|=reveal.tick(f,dt,app->reduced||app->contrast||app->opaque||
+                        dragged||edit||view.entry.active,removing,stack.progress);
     moving|=elastic.tick(f,dt,app->reduced||app->contrast||app->opaque);
     moving|=depth.update(f,dt,app->reduced||app->contrast||app->opaque,
                          app->editing||edit||view.entry.active);
@@ -127,21 +156,33 @@ void Card::draw(){
         f.rainSeed=float(index);
         f.weatherKind=float(int(climate.sky));
         f.weatherStrength=climate.strength;
-        f.weatherDay=climate.day?1.f:0.f;
+        weatherLight(f,view.weather,now);
         if(climate.sky==Sky::Fog)condensation.submit(f,now);
     }
     view.contrast=app->contrast;
-    // Readability is a foreground concern. Nothing below changes the glass.
+    // Reuse the background's coarse light map for stable ink selection.
     if(!texture)view.light=false;
     else if(ink)view.light=ink==1;
     else view.light=bg->lightBehind(layout.rect(pos),view.light);
+    f.inkTone=!texture||view.contrast?0.f:view.light?-1.f:1.f;
     view.editing=app->editing;
     view.digital=digital();
     if(index>=cardCount&&view.kind==Kind::Music)view.music=app->cards[4].view.music;
+    if(view.kind==Kind::Tasks)view.detail.open=view.entry.active;
+    if(view.countdown){
+        view.detail.open=view.timerDraft>=0;
+        if(view.detail.open)view.lastDraft=view.timerDraft;
+    }
+    if(view.kind==Kind::Weather&&!view.weather.valid)view.detail={};
+    if(view.kind==Kind::Music){
+        view.detail.open=state.musicCover;
+        if(!view.music.track.connected)view.detail.phase=state.musicCover?1.f:0.f;
+    }
+    moving|=view.detail.tick(dt,app->reduced||app->contrast||app->opaque);
     gpu->draw(f,shape,texture);
     view.hover=pose.motion.light.x;
     view.pressure=f.pressure;
-    paint(*gpu,state,view,f.w/shape.width,pose.x+depth.shiftX,pose.y+depth.shiftY,stack);
+    paint(*gpu,state,view,f.w/shape.width,f.cx+depth.shiftX,f.cy+depth.shiftY,stack);
     gpu->present();
     if(retiring){
         HWND old=std::exchange(retiring,nullptr);
@@ -161,6 +202,9 @@ void Card::draw(){
         SetPropW(hwnd,L"GlassMotion",HANDLE(INT_PTR(app->reduced||app->contrast||app->opaque?1:2)));
         SetPropW(hwnd,L"GlassFrame",HANDLE(INT_PTR(gpu->frames)));
         SetPropW(hwnd,L"GlassMoving",HANDLE(INT_PTR(moving)));
+        SetPropW(hwnd,L"DetailOpen",HANDLE(INT_PTR(view.detail.open)));
+        SetPropW(hwnd,L"DetailPhase",HANDLE(INT_PTR(std::lround(view.detail.phase*1000))));
+        SetPropW(hwnd,L"GlassReveal",HANDLE(INT_PTR(std::lround(1000*std::abs(reveal.zoom-1)))));
         SetPropW(hwnd,L"HasWallpaper",HANDLE(INT_PTR(hasSurface)));
         if(std::hypot(f.dragX,f.dragY)>.001f)SetPropW(hwnd,L"DragObserved",HANDLE(INT_PTR(1)));
         SetPropW(hwnd,L"WeatherAnimation",HANDLE(INT_PTR(1000*climate.rain())));
@@ -177,6 +221,8 @@ void Card::draw(){
         SetPropW(hwnd,L"SystemRam",HANDLE(INT_PTR(1+view.telemetry.load().memory)));
         SetPropW(hwnd,L"SystemGpu",HANDLE(INT_PTR(1+view.telemetry.load().gpu)));
         SetPropW(hwnd,L"PowerState",HANDLE(INT_PTR(1+int(view.telemetry.battery.presence))));
+        if(view.kind==Kind::Battery)
+            SetPropW(hwnd,L"AccessoryCount",HANDLE(INT_PTR(view.telemetry.accessories.size()+1)));
         SetPropW(hwnd,L"GlassPreset",HANDLE(INT_PTR(glass.preset+1)));
         SetPropW(hwnd,L"GlassPercent",HANDLE(INT_PTR(glass.glassPercent()+1)));
     }
@@ -231,23 +277,32 @@ void Card::draw(){
 }
 bool Card::inside(POINT p)const{
     if(editAction(p)!=None)return true;
-    const float zoom=pose.zoomAt(view.pressure);
-    return luma::inside(shape,(p.x-pose.x)/zoom+shape.width*.5f,(p.y-pose.y)/zoom+shape.height*.5f);
+    const float zoom=pose.zoomAt(view.pressure)*reveal.zoom;
+    return luma::inside(shape,(p.x-pose.x-reveal.shiftX)/zoom+shape.width*.5f,
+                        (p.y-pose.y-reveal.shiftY)/zoom+shape.height*.5f);
 }
 int Card::target(POINT p)const{
     if(app->editing)return editAction(p);
     if(!inside(p))return None;
     if(id==0&&!view.countdown&&app->state.groupOf(index)>=0&&!app->state.stacked(index))return None;
-    const float zoom=pose.zoomAt(view.pressure);
-    return hit(app->state,view,(p.x-pose.x-depth.shiftX)/zoom+shape.width*.5f,
-               (p.y-pose.y-depth.shiftY)/zoom+shape.height*.5f);
+    const float zoom=pose.zoomAt(view.pressure)*reveal.zoom;
+    return hit(app->state,view,(p.x-pose.x-reveal.shiftX-depth.shiftX)/zoom+shape.width*.5f,
+               (p.y-pose.y-reveal.shiftY-depth.shiftY)/zoom+shape.height*.5f);
 }
 void Card::pointer(POINT p){
     const bool wasOver=over;
     const int priorAction=view.hovered;
     POINT screen=p;ClientToScreen(hwnd,&screen);
-    if(held&&!dragged && (std::abs(screen.x-grab.x)>=GetSystemMetricsForDpi(SM_CXDRAG,GetDpiForWindow(hwnd)) ||
+    // Leaving an edit button cancels the click without turning it into a move.
+    const bool badge=app->editing&&(view.pressed==HideCard||view.pressed==ChangeWidth);
+    if(held&&!dragged&&!badge && (std::abs(screen.x-grab.x)>=GetSystemMetricsForDpi(SM_CXDRAG,GetDpiForWindow(hwnd)) ||
                          std::abs(screen.y-grab.y)>=GetSystemMetricsForDpi(SM_CYDRAG,GetDpiForWindow(hwnd)))){
+        if(view.pressed>=ShelfFile&&view.pressed<ShelfFile+personal::rows){
+            if(GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON)?VK_RBUTTON:VK_LBUTTON)&0x8000)
+                dragShelfItem(*this,view.pressed);
+            else closeGesture(false);
+            return;
+        }
         dragged=true;
         view.pressed=None;
     }
@@ -279,9 +334,8 @@ void Card::pointer(POINT p){
     over=inside(p);
     pose.dx=p.x-pose.x;pose.dy=p.y-pose.y;
     if(climate.sky==Sky::Fog&&hasSurface&&over&&!held&&!app->editing){
-        const float zoom=pose.zoomAt(view.pressure);
-        condensation.trace(pose.dx/zoom,pose.dy/zoom,GetTickCount64());
-        dirty=true;
+        const float zoom=pose.zoomAt(view.pressure)*reveal.zoom;
+        dirty|=condensation.trace((pose.dx-reveal.shiftX)/zoom,(pose.dy-reveal.shiftY)/zoom,GetTickCount64());
     }else condensation.end();
     view.hovered=dragged?None:target(p);
     dirty|=held||wasOver!=over||priorAction!=view.hovered;
@@ -293,10 +347,11 @@ void Card::closeGesture(bool commit){
     KillTimer(hwnd,watchdog);
     if(GetCapture()==hwnd)ReleaseCapture();
     view.pressed=None;
+    auto restorePlacement=[&]{place();app->resolveOverlaps(false);};
     if(dragged&&app->editing){
         app->cancelDrag();
         if(commit)app->previewMove(*this,drop,true);
-        else place();
+        else restorePlacement();
     }else if(dragged&&!app->state.locked){
         if(commit){
             // Quick drops and unrelated pairs must not bury a card under
@@ -314,18 +369,23 @@ void Card::closeGesture(bool commit){
                 RECT bar{};
                 if(IsWindowVisible(app->dock))GetWindowRect(app->dock,&bar);
                 const auto free=layout.available(pos,others,bar);
-                if(free.x==pos.x&&free.y==pos.y)place();
+                // No valid drop. Never commit a temporary position on a
+                // borrowed monitor over the user's remembered home screen.
+                if(free.x==pos.x&&free.y==pos.y)commit=false;
                 else moveTo(free);
             }
+        }
+        if(commit){
             app->rememberLayout(app->state.capture(L""));
             layout.remember(pos,app->state.slot(index),info.szDevice);
             app->save();
-        }else place();
+        }else restorePlacement();
     }
     dragged=false;
     dirty=true;
 }
 void Card::page(int amount){
+    if(personalKind(view.kind))return personalScroll(*this,amount);
     if(id==1){
         if(view.hovered<None)view.hovered=None;
         view.monthDelta=std::clamp(view.monthDelta+amount,-1200,1200);
@@ -338,6 +398,16 @@ void Card::page(int amount){
 }
 void Card::activate(int action){
     if(action==HideCard||action==ChangeWidth){command(action);return;}
+    if(personalKind(view.kind))return personalAction(*this,action);
+    if(action==MusicCover&&view.kind==Kind::Music&&view.music.track.connected){
+        app->music.setCoverMode(*app,!app->state.musicCover);
+        return;
+    }
+    if(action==WeatherDetail&&view.kind==Kind::Weather&&view.weather.valid){
+        view.detail.open=!view.detail.open;
+        view.hovered=None;dirty=true;
+        return;
+    }
     if(view.countdown&&action>=TimerToggle&&action<=TimerLast){
         if(view.timerDraft>=0){
             if(action>=TimerHourUp){
@@ -369,6 +439,12 @@ void Card::activate(int action){
     }
 }
 void Card::keyboard(WPARAM v){
+    if(v==VK_ESCAPE&&view.kind==Kind::Music&&view.music.track.connected&&view.detail.open){
+        closeGesture(false);app->music.setCoverMode(*app,false);return;
+    }
+    if(v==VK_ESCAPE&&view.detail.open&&view.kind==Kind::Weather){
+        closeGesture(false);view.detail.open=false;dirty=true;return;
+    }
     if(v==VK_ESCAPE&&view.timerDraft>=0){
         closeGesture(false);view.timerDraft=-1;view.focus=keyMode?TimerToggle:None;dirty=true;return;
     }
@@ -389,9 +465,11 @@ void Card::keyboard(WPARAM v){
     }else if(view.kind==Kind::Music){
         const auto& t=view.music.track;
         auto enabled=[&](int action){
+            if(action==MusicCover)return t.connected;
             return action==MusicLyrics||(action==MusicPlay?t.canToggle:action==MusicPrev?t.canPrev:t.canNext);
         };
-        do {view.focus=MusicPrev+(view.focus-MusicPrev+step+4)%4;}while(!enabled(view.focus));
+        constexpr int actions=MusicCover-MusicPrev+1;
+        do {view.focus=MusicPrev+(view.focus-MusicPrev+step+actions)%actions;}while(!enabled(view.focus));
     }else if(id==1){
         int n=view.focus==Previous?0:view.focus==Today?1:2;
         view.focus=std::array<int,3>{Previous,Today,Next}[(n+step+3)%3];
@@ -419,7 +497,7 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
         if(LOWORD(lp)==HTCLIENT){
             GetCursorPos(&p);ScreenToClient(hwnd,&p);
             const int action=target(p);
-            auto cursor=dragged?IDC_SIZEALL:action==MusicLyrics||action<None?IDC_ARROW:
+            auto cursor=action==NoteOpen?IDC_IBEAM:dragged?IDC_SIZEALL:action==MusicLyrics||action<None?IDC_ARROW:
                         action!=None?IDC_HAND:!a.editing&&a.state.locked?IDC_ARROW:IDC_SIZEALL;
             SetCursor(LoadCursorW(nullptr,cursor));return TRUE;
         }
@@ -492,24 +570,23 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
         }
         return 0;
     case WM_CLOSE:if(!a.modal)command(HideCard);return 0;
+    case WM_ENDSESSION:
+        if(wp&&edit&&view.kind==Kind::Note)finishNote(true,false);
+        break;
     case changed:a.restoreDesktop();return 0;
     case WM_SIZE:
         if(wp==SIZE_MINIMIZED&&a.state.slot(index).visible)
             SetTimer(a.root(),desktopTimer,120,nullptr);
         break;
     case musicChanged:if(index==0)a.music.poll(a);return 0;
-    case WM_SETTINGCHANGE:
-        // The shared Dock host handles wallpaper and appearance separately.
-        if(wp!=SPI_SETWORKAREA)break;
-        [[fallthrough]];
-    case WM_DISPLAYCHANGE:case WM_DPICHANGED:
-        SetTimer(a.root(),refresh,250,nullptr);break;
-    case WM_TIMECHANGE:a.clock();a.scheduleStacks();break;
-    case WM_POWERBROADCAST:
-        if(index==0&&wp==PBT_APMPOWERSTATUSCHANGE){a.nextSample=0;a.ambient(true);a.scheduleStacks();}
-        if(wp==PBT_APMRESUMEAUTOMATIC||wp==PBT_APMRESUMESUSPEND)SetTimer(a.root(),refresh,350,nullptr);
+    case photoReady:if(index==0)a.personal.finish(a);return 0;
+    case WM_DPICHANGED:
+        // The shared host already coalesces desktop-wide broadcasts.
+        if(!a.locked)SetTimer(a.root(),refresh,250,nullptr);
         break;
+    case WM_TIMECHANGE:a.clock();a.scheduleStacks();break;
     case WM_TIMER:
+        if(wp==photoTimer&&view.kind==Kind::Photos){a.personal.request(a,1,true);return 0;}
         if((wp==desktopFrameTimer||wp==desktopTimer)&&index==0){
             KillTimer(hwnd,wp);
             a.restoreDesktop(true);
@@ -524,7 +601,10 @@ LRESULT Card::event(UINT msg,WPARAM wp,LPARAM lp){
         if(wp==forecastTimer && id==3 && !a.modal)weather.poll(a);
         if(wp==tick)a.clock();
         if(wp==refresh&&!a.modal && std::none_of(a.cards.begin(),a.cards.end(),[](auto& c){return c.held;})){
-            KillTimer(hwnd,refresh);a.refreshAll(true);
+            KillTimer(hwnd,refresh);
+            if(a.locked)break;
+            a.refreshAll(true);
+            a.restoreDesktop(true);
         }
         if(wp==settle){KillTimer(hwnd,settle);a.report(L"widgets-settled.txt");}
         if(wp==watchdog&&held){

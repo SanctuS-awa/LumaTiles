@@ -34,6 +34,7 @@ void App::ambient(bool checkExposure){
     if(!requested){
         KillTimer(root(),ambientTimer);
         if(samplingLoad||samplingPower)telemetry.sample(false,false);
+        telemetry.accessories(false,now);
         samplingLoad=samplingPower=false;
         nextSample=nextExposure=exposedMask=0;
         return;
@@ -51,6 +52,7 @@ void App::ambient(bool checkExposure){
         samplingLoad=system;samplingPower=power;
         nextSample=now+(system?2000:30000);
     }
+    telemetry.accessories(power&&state.accessoryPower,now);
     const auto& data=telemetry.view();
     auto due=system||power?std::min(nextSample,nextExposure):nextExposure;
     for(auto& card:cards){
@@ -66,8 +68,11 @@ void App::ambient(bool checkExposure){
         if((bit&loadMask)&&card.view.telemetry!=data){
             card.view.telemetry=data;card.dirty=true;
         }
-        if((bit&powerMask)&&card.view.telemetry.battery!=data.battery){
-            card.view.telemetry.battery=data.battery;card.dirty=true;
+        if((bit&powerMask)&&(card.view.telemetry.battery!=data.battery||
+                              card.view.telemetry.accessories!=data.accessories)){
+            card.view.telemetry.battery=data.battery;
+            card.view.telemetry.accessories=data.accessories;
+            card.dirty=true;
         }
     }
     SetTimer(root(),ambientTimer,UINT(due>now?due-now:20),nullptr);

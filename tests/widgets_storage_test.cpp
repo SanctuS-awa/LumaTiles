@@ -509,6 +509,7 @@ int main() {
     parsed.apply(parsed.profiles.front());
     REQUIRE(parsed.desktopHidden&&parsed.tileGlass==preferences.tileGlass&&parsed.tileInk==preferences.tileInk);
     REQUIRE(parsed.capture(snapshot.name)==snapshot&&parsed.anyVisible());
+    REQUIRE(!parsed.accessoryPower&&parsed.indexOf(Kind::Photos)==-1&&parsed.tileGlass[9]==-1);
     for (int invalid : {-2,101,256}) {
         State bad=preferences;
         bad.tileGlass[0]=invalid;
@@ -542,6 +543,33 @@ int main() {
     REQUIRE(saveState(dir,agenda)&&versionByte()==8&&loadState(dir,parsed));
     REQUIRE(!parsed.desktopHidden&&parsed.tileGlass==State::inheritStyle&&parsed.tileInk==State::inheritStyle);
 
+    State personal=preferences;
+    personal.accessoryPower=true;
+    REQUIRE(saveState(dir,personal)&&versionByte()==12&&loadState(dir,parsed)&&parsed.accessoryPower);
+    REQUIRE(!parsed.musicCover);
+    personal.musicCover=true;
+    const auto savedLayout=personal.capture(L"布局");
+    REQUIRE(saveState(dir,personal)&&versionByte()==13&&loadState(dir,parsed));
+    REQUIRE(parsed.musicCover&&parsed.accessoryPower&&parsed.musicOnline==personal.musicOnline);
+    parsed.apply(savedLayout);
+    REQUIRE(parsed.musicCover&&parsed.capture(savedLayout.name)==savedLayout);
+    personal.musicCover=false;
+    REQUIRE(saveState(dir,personal)&&versionByte()==12&&loadState(dir,parsed)&&!parsed.musicCover);
+    personal.accessoryPower=false;
+    personal.tileInk[8]=1;
+    REQUIRE(saveState(dir,personal)&&versionByte()==12&&loadState(dir,parsed)&&parsed.tileInk[8]==1);
+    personal.tileInk[8]=-1;
+    personal.extras.push_back({Kind::Shelf,Slot{true,true,L"左屏",.5,.25},true});
+    personal.extras.push_back({Kind::Photos,Slot{false}});
+    personal.extras.push_back({Kind::Note});
+    personal.profiles.push_back(personal.capture(L"相片与便签"));
+    REQUIRE(saveState(dir,personal)&&versionByte()==12&&loadState(dir,parsed));
+    REQUIRE(parsed.capture(L"")==personal.capture(L"")&&parsed.profiles==personal.profiles);
+    REQUIRE(parsed.isWide(Kind::Shelf)&&!parsed.isWide(Kind::Note)&&!parsed.slot(parsed.indexOf(Kind::Photos)).visible);
+    personal.extras.push_back({Kind::Shelf});
+    REQUIRE(!saveState(dir,personal));
+    personal.extras.clear();
+    REQUIRE(saveState(dir,personal)&&versionByte()==12&&loadState(dir,parsed)&&parsed.profiles==personal.profiles);
     // An archived timer alone requires the new version. Its counter is
     // separate from the page and never serialized here.
     State timed=agenda;
@@ -641,7 +669,7 @@ int main() {
     full.stacks[0].separated.assign(full.stacks[0].members.size(),full.slot(3));
     for(int i=0;i<maxProfiles;++i)
         full.profiles.push_back(full.capture(std::wstring(maxProfileName,wchar_t(L'甲'+i))));
-    REQUIRE(saveState(dir,full)&&versionByte()==11&&loadState(dir,parsed)); // 24th slot needs v11.
+    REQUIRE(saveState(dir,full)&&versionByte()==12&&loadState(dir,parsed)); // 27th slot needs v12.
     REQUIRE(parsed.capture(L"")==full.capture(L"")&&parsed.profiles==full.profiles);
     mixed.stacks.clear();
     mixed.profiles.clear();

@@ -32,7 +32,10 @@ float3 applyDrops(float3 linearColor,float2 pixel,float amount) {
         float3 flow=beadNoise(float2(lane,layer+71.));
         float t=rainTime*(.085+.102*flow.x+.074*amount)+flow.y;
         float phase=frac(t);
-        float travel=fixedDrop?0.:floor(t)+phase*phase*(3.-2.*phase);
+        // Surface tension holds the head until enough water has joined.
+        // Travel and its derivative agree at successive lane boundaries.
+        float falling=saturate((phase-.30)/.70);
+        float travel=fixedDrop?0.:floor(t)+falling*falling*(3.-2.*falling);
         q.y+=(flow.z-travel)*cell.y;
         float2 tile=floor(q/cell);
         float3 h=beadNoise(tile+layer*37.);
@@ -46,32 +49,42 @@ float3 applyDrops(float3 linearColor,float2 pixel,float amount) {
         float density=fixedDrop?.20+.42*amount:.25+.73*amount;
         // Keep size independent from the density cutoff in light drizzle.
         float gate=saturate((density-frac(6.73*h.y+h.z))*10.)*growth;
-        float speed=fixedDrop?0.:phase*(1.-phase)*4.;
+        float speed=falling*(1.-falling)*4.;
         // Follow a curved path in glass coordinates. The trail lines up
         // with the positions occupied by the bead in previous frames.
         if(!fixedDrop){
             d.x+=1.18*sin(p.y*.101+flow.z*6.283)+.49*sin(p.y*.26+h.x*6.283);
-            radius*=.86+.18*speed;
         }
         float4 shape=float4(d,length(d)-radius,radius);
         if(!fixedDrop){
             float trail=saturate(1.+d.y/(cell.y*.47))*saturate(-d.y)*speed*gate;
             float path=1.-smoothstep(.12,1.50,abs(d.x));
-            wet*=1.-trail*path;
+            wet*=1.-trail*(1.-smoothstep(.5*radius,1.18*radius,abs(d.x)));
             base+=edge*trail*path*(.046+.037*d.x);
+            // Draw a feeder into the stationary head. Approximate volume
+            // transfer with complementary radius envelopes. The merged
+            // drop then sheds a little of its water in the trailing film.
+            float gather=smoothstep(.07,.30,phase);
+            float joined=smoothstep(.13,.31,phase);
+            float feedSize=.71*radius*smoothstep(.0,.09,phase)*(1.-joined);
+            float side=h.x<.5?-1.:1.;
+            float2 feed=d-float2(side*1.21,-1.78)*radius*(1.-gather);
+            float headSize=radius*(.85+.15*joined*(1.-smoothstep(.61,1.,phase)));
+            float2 head=d/float2(1.+.055*joined*(1.-falling),1.+speed*.43);
+            shape=float4(head,length(head)-headSize,headSize);
+            [branch] if(phase<.31){
+                float dist=length(feed)-feedSize+1.25*(1.-saturate(feedSize*2.));
+                shape=joinDrops(shape,float4(feed,dist,feedSize),1.3);
+            }
             // Small drops stay pinned to the glass, not the moving cell.
             // Only the ones touched by the head are drawn into the stream.
             float cycleY=p.y*.091+flow.y;
             float seed=frac(floor(cycleY)*.618+h.y);
             float2 satellite=float2(d.x+(seed-.5)*4.6,(frac(cycleY)-.5)/.091);
             float tiny=.66+.68*frac(seed*3.7);
-            float height=1.+speed*.41;
-            float2 head=d/float2(1.,height);
-            float dist=length(head)-radius;
-            float retained=smoothstep(-cell.y*.52,-cell.y*.16,d.y)*
-                           (1.-smoothstep(8.,17.,d.y));
+            float retained=smoothstep(-2.,2.,d.y)*(1.-smoothstep(10.,19.,d.y));
             float dropSize=tiny*retained;
-            shape=joinDrops(float4(head,dist,radius),
+            shape=joinDrops(shape,
                             float4(satellite,length(satellite)-dropSize+1.5*(1.-retained),dropSize),
                             1.6);
         }

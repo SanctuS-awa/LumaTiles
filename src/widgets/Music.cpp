@@ -50,6 +50,17 @@ std::wstring MusicController::summary(const App& app)const{
     return L"播放中";
 }
 
+void MusicController::setCoverMode(App& app,bool cover){
+    if(!app.awake||app.modal||app.locked||app.state.musicCover==cover)return;
+    app.state.musicCover=cover;
+    for(auto& card:app.cards)if(card.view.kind==Kind::Music){
+        card.view.detail.open=cover;
+        card.view.hovered=None;
+        card.dirty=true;
+    }
+    app.save();
+}
+
 void MusicController::stop(App& app){
     if(app.root())KillTimer(app.root(),musicTimer);
     if(!started)return;

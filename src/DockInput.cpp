@@ -202,6 +202,40 @@ void App::dropFiles(HDROP drop){
     DragFinish(drop);
     add(std::move(paths),count());
 }
+void App::powerEvent(DesktopPower::Event event){
+    if(!power.update(event))return;
+    if(power.paused()){
+        ++generation; // Ignore any wallpaper result from the previous desktop.
+        firstSignal=0;
+        for(auto timer:{checkSource,sampleLayer,reloadSource,refresh,settleDesktop,settlePower,recover})
+            KillTimer(window,timer);
+    }else{
+        nextVisibility=0;
+        desk.nextSample=0;
+        wallpaperDirty=true;
+        desk.backgrounds.clear();
+        SetTimer(window,checkSource,2000,nullptr);
+        SetTimer(window,refresh,240,nullptr);
+        // Docks, external displays and Explorer can reconnect after the
+        // resume event. Recheck once without reloading a healthy backdrop.
+        SetTimer(window,settleDesktop,1650,nullptr);
+    }
+    policy();
+}
+
+void App::refreshDesktop(bool settling){
+    if(power.paused())return;
+    if(!gpu||FAILED(gpu->device()->GetDeviceRemovedReason()))recoverGraphics(false);
+    const auto before=monitor;
+    place();
+    if(!settling||monitor!=before||sources.poll())refreshWallpaper();
+    if(desk.awake){
+        desk.refreshAll(false);
+        desk.restoreDesktop(true);
+    }
+    policy();
+}
+
 LRESULT App::handle(UINT msg,WPARAM wp,LPARAM lp){
     if(msg==WM_ERASEBKGND)return 1;
     if(msg==WM_CLOSE){closing=true;return 0;}
@@ -307,21 +341,53 @@ LRESULT App::handle(UINT msg,WPARAM wp,LPARAM lp){
         }else if(msg==WM_THEMECHANGED || !wp)queueWallpaper(900);
         break;}
     case WM_WTSSESSION_CHANGE:
-        if(wp==WTS_SESSION_LOCK||wp==WTS_SESSION_UNLOCK){
-            locked=wp==WTS_SESSION_LOCK;policy();
-            if(!locked)SetTimer(window,refresh,250,nullptr);
-        }
+        if(wp==WTS_SESSION_LOCK)powerEvent(DesktopPower::Event::Lock);
+        if(wp==WTS_SESSION_UNLOCK)powerEvent(DesktopPower::Event::Unlock);
         break;
-    case WM_POWERBROADCAST:
-        if(wp==PBT_APMSUSPEND||wp==PBT_APMRESUMEAUTOMATIC||wp==PBT_APMRESUMESUSPEND){
-            asleep=wp==PBT_APMSUSPEND;policy();
-            if(!asleep)SetTimer(window,refresh,250,nullptr);
+    case WM_POWERBROADCAST:{
+        bool batteryChanged=wp==PBT_APMPOWERSTATUSCHANGE;
+        if(wp==PBT_APMSUSPEND)powerEvent(DesktopPower::Event::Suspend);
+        if(wp==PBT_APMRESUMEAUTOMATIC)powerEvent(DesktopPower::Event::Resume);
+        if(wp==PBT_APMRESUMESUSPEND)powerEvent(DesktopPower::Event::UserResume);
+        if(wp==PBT_POWERSETTINGCHANGE&&lp){
+            const auto& change=*reinterpret_cast<const POWERBROADCAST_SETTING*>(lp);
+            if(change.PowerSetting==GUID_SESSION_DISPLAY_STATUS&&change.DataLength==sizeof(DWORD)){
+                DWORD state{};
+                memcpy(&state,change.Data,sizeof(state));
+                if(state==PowerMonitorOff)powerEvent(DesktopPower::Event::ScreenOff);
+                if(state==PowerMonitorOn||state==PowerMonitorDim)powerEvent(DesktopPower::Event::ScreenOn);
+            }
+            if(change.PowerSetting==GUID_ACDC_POWER_SOURCE)batteryChanged=true;
         }
-        break;
+        if(batteryChanged&&desk.awake&&!power.paused()){
+            desk.nextSample=0;
+            desk.ambient(true);
+            desk.scheduleStacks();
+            // Some battery drivers report AC before updating the charge flag.
+            // Recheck once, then return to the normal low-frequency sampling.
+            if(desk.state.stacked(5)&&(desk.visibleKind(widgets::Kind::System)||desk.visibleKind(widgets::Kind::Battery)))
+                SetTimer(window,settlePower,2000,nullptr);
+        }
+        return TRUE;}
     case WM_DPICHANGED:case WM_DISPLAYCHANGE:SetTimer(window,refresh,140,nullptr);break;
     case WM_TIMER:
+        if(wp==settlePower){
+            KillTimer(window,settlePower);
+            if(desk.awake&&!power.paused()){
+                desk.nextSample=0;
+                desk.ambient(true);
+                desk.scheduleStacks();
+            }
+            return 0;
+        }
+        if(wp==migrateStartup&&migrationPending){
+            migrationPending=false;
+            KillTimer(window,migrateStartup);
+            startup::migrateLogin();
+            panel.refreshLogin();
+        }
         if(wp==retryTray)trayIcon();
-        if(wp==retryEdge&&!busy()&&!locked&&!asleep&&ensureEdge())policy();
+        if(wp==retryEdge&&!busy()&&!power.paused()&&ensureEdge())policy();
         if(wp==sampleLayer)requestFrame();
         if(wp==dismiss&&!busy()&&!hover){
             KillTimer(window,dismiss);
@@ -335,18 +401,24 @@ LRESULT App::handle(UINT msg,WPARAM wp,LPARAM lp){
         if(wp==reloadSource){
             KillTimer(window,reloadSource);
             firstSignal=0;
+            if(power.paused())break;
             if(blocked()||gesture||modal||desk.modal)
                 SetTimer(window,reloadSource,1500,nullptr);
             else refreshWallpaper();
         }
         if(wp==hint)showTip();
         if(wp==watch)watchDrag();
-        if(wp==refresh&&!gesture&&!modal){
-            KillTimer(window,refresh);place();refreshWallpaper();
+        if(wp==refresh||wp==settleDesktop){
+            KillTimer(window,wp);
+            if(power.paused())break;
+            if(gesture||modal||desk.modal||std::any_of(desk.cards.begin(),desk.cards.end(),
+               [](const auto& card){return card.held;}))
+                SetTimer(window,wp,300,nullptr);
+            else refreshDesktop(wp==settleDesktop);
         }
         if(wp==recover){
             KillTimer(window,recover);
-            rebuild(true);
+            if(!gpu)recoverGraphics(true);
         }
         if(wp==100||wp==101){KillTimer(window,wp);writeStats(wp==100?L"first.txt":L"stable.txt");}
         if(wp==102){

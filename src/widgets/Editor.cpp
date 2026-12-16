@@ -1,4 +1,5 @@
 #include "App.h"
+#include "DisplayLayout.h"
 #include "../DesktopLayer.h"
 #include <shellscalingapi.h>
 #include <stdexcept>
@@ -15,6 +16,7 @@ bool widthFor(Kind kind,bool large){
     return kind==Kind::Music || (kind!=Kind::Clock&&large);
 }
 void releaseCard(Card& c){
+    releasePersonal(c);
     if(c.edit)c.finishEntry(true,false);
     c.closeGesture(false);
     c.gpu.reset();
@@ -65,6 +67,7 @@ void App::createCard(int index,Kind kind){
         if(!CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,
             windowClass,title.c_str(),WS_POPUP,0,0,100,100,nullptr,nullptr,GetModuleHandleW(nullptr),&c))
             throw std::runtime_error("Card creation failed");
+        if(personalKind(kind))setupPersonal(c);
         if(awake){
             if(!cards.front().gpu)throw std::runtime_error("Graphics unavailable");
             c.gpu=std::make_unique<luma::Renderer>(c.hwnd,false,cards.front().gpu.get());
@@ -120,20 +123,54 @@ void App::endEditing(bool notify,bool keepPanel){
     if(notify&&leaveEditor)leaveEditor();
 }
 
-// A larger zoom can make previously separate normalized positions overlap.
-// Only reflow screens with a collision. A temporary display change must
-// not rewrite the anchors on a disconnected monitor.
 bool App::resolveOverlaps(bool persist){
+    // If the user changed a size while this display was already adapting,
+    // validate the change without committing the temporary arrangement.
+    std::array<bool,maxCards> priorFallback{};
+    if(persist)for(const auto& c:cards)priorFallback[c.index]=c.layout.wasTemporary;
+    // A cancelled drag or an explicit size/profile change must start from
+    // requested dimensions, even after a successful temporary fit.
+    if(std::any_of(cards.begin(),cards.end(),[](const Card& c){return c.layout.temporary;})){
+        for(auto& c:cards)if(state.slot(c.index).placed)c.place();
+        for(auto& c:cards)if(!state.slot(c.index).placed)c.place();
+    }
     std::map<HMONITOR,std::vector<GridItem>> screens;
     for(auto& c:cards)if(c.monitor&&state.slot(c.index).visible)
         screens[c.monitor].push_back({c.index,c.layout.rect(c.pos)});
     RECT bar{};
     if(IsWindowVisible(dock))GetWindowRect(dock,&bar);
+    bool complete=true;
     for(auto& [_,items]:screens){
+        const auto device=cards[items.front().index].info.szDevice;
+        if(!persist||std::any_of(items.begin(),items.end(),[&](const GridItem& item){
+            return priorFallback[item.index]||display::borrowed(state.slot(item.index),device);
+        })){
+            std::vector<display::Placement> positions;
+            for(const auto& item:items){
+                auto& c=cards[item.index];
+                positions.push_back({item.index,c.layout,c.pos});
+            }
+            if(!display::fit(positions,state,device,bar,!persist)){
+                complete=false;
+                continue;
+            }
+            for(const auto& p:positions)if(p.layout.temporary){
+                auto& c=cards[p.index];
+                c.layout=p.layout;
+                c.pose.scale=c.layout.scale;
+                c.pose.x=c.layout.width()*.5f;
+                c.pose.y=c.layout.height()*.5f;
+                c.moveTo(p.pos);
+            }
+            continue;
+        }
         int anchor=-1;
         RECT intersection{};
-        for(const auto& item:items)for(const auto& other:items)
-            if(item.index<other.index&&IntersectRect(&intersection,&item.rect,&other.rect))anchor=item.index;
+        for(const auto& item:items){
+            if(IntersectRect(&intersection,&item.rect,&bar))anchor=item.index;
+            for(const auto& other:items)
+                if(item.index<other.index&&IntersectRect(&intersection,&item.rect,&other.rect))anchor=item.index;
+        }
         if(anchor<0)continue;
         auto& c=cards[anchor];
         std::erase_if(items,[&](const auto& item){return item.index==anchor;});
@@ -149,10 +186,10 @@ bool App::resolveOverlaps(bool persist){
         for(const auto& move:plan.moves){
             auto& target=cards[move.index];
             target.moveTo({move.rect.left,move.rect.top});
-            if(persist)target.layout.remember(target.pos,state.slot(move.index),target.info.szDevice);
+            target.layout.remember(target.pos,state.slot(move.index),target.info.szDevice);
         }
     }
-    return true;
+    return complete;
 }
 
 App::Placement App::placement(Kind kind,bool large,POINT screen,int moving){
@@ -172,13 +209,16 @@ App::Placement App::placement(Kind kind,bool large,POINT screen,int moving){
     const bool musicVisible=kind==Kind::Music||state.slots[int(Kind::Music)].visible;
     l=measure(mi.rcWork,dpi,state.zoom,int(kind),musicVisible,widths);
     l.w=px(l.scale*(widthFor(kind,large)?wide:side));
+    for(const auto& c:cards)if(c.monitor==dest.monitor&&c.layout.temporary&&state.slot(c.index).visible)
+        l=l.scaledTo(std::min(l.scale,c.layout.scale));
     std::vector<GridItem> others;
     for(auto& c:cards){
         if(c.index==moving||!state.slot(c.index).visible||c.monitor!=dest.monitor)continue;
         auto proposed=measure(mi.rcWork,dpi,state.zoom,c.id,musicVisible,widths);
         proposed.w=px(proposed.scale*(c.wideFlag()?wide:side));
+        proposed=proposed.scaledTo(l.scale);
         Slot slot=state.slot(c.index);
-        if(!slot.placed)c.layout.remember(c.pos,slot,c.info.szDevice);
+        if(!slot.placed||c.layout.temporary)c.layout.remember(c.pos,slot,c.info.szDevice);
         others.push_back({c.index,proposed.rect(proposed.position(c.id,slot))});
     }
     RECT bar{};
@@ -196,11 +236,12 @@ void App::commitPlacement(int index,const Placement& dest){
     // the following layout pass cannot undo a user's explicit arrangement.
     for(auto& c:cards){
         auto& s=state.slot(c.index);
-        if(c.index!=index&&s.visible&&!s.placed&&c.monitor==dest.monitor)
+        if(c.index!=index&&s.visible&&!s.placed&&c.monitor==dest.monitor&&!c.layout.temporary)
             c.layout.remember(c.pos,s,c.info.szDevice);
     }
     for(const auto& move:plan.moves){
         auto& c=cards[move.index];
+        if(c.layout.preserveAnchor(state.slot(move.index),dest.info.szDevice))continue;
         auto resized=dest.layout;
         resized.w=px(resized.scale*(c.wideFlag()?wide:side));
         resized.remember({move.rect.left,move.rect.top},state.slot(move.index),dest.info.szDevice);
@@ -216,7 +257,7 @@ void App::previewMove(Card& c,POINT screen,bool commit){
     if(commit){
         grid.hide();
         if(dest.plan.valid){rememberLayout(state.capture(L""));commitPlacement(c.index,dest);}
-        else {c.place();library.message(L"请拖到桌面的空位或其他卡片上");}
+        else {c.place();resolveOverlaps(false);library.message(L"请拖到桌面的空位或其他卡片上");}
         return;
     }
     if(dest.monitor&&dest.monitor!=c.monitor)c.locate(dest.monitor);
@@ -230,6 +271,11 @@ void App::resizeWidget(int index){
     auto& c=cards[index];
     if(!resizable(c.view.kind)||!state.slot(index).visible)return;
     bool large=!c.wideFlag();
+    // A resize badge changes the card's width, not its owning monitor.
+    if(c.layout.preserveAnchor(state.slot(index),c.info.szDevice)){
+        setWide(c.view.kind,large);
+        return;
+    }
     auto dest=placement(c.view.kind,large,{c.pos.x+c.layout.w/2,c.pos.y+c.layout.h/2},index);
     if(!dest.plan.valid){
         if(editing)library.message(L"空间不足，请先移动卡片");
@@ -289,7 +335,7 @@ void App::restoreProfile(const Profile& profile,bool undo){
     }
     grid.hide();
     const auto prior=state.capture(L"");
-    auto load=[&](const Profile& p){
+    auto load=[&](const Profile& p,bool validate){
         state.stacks.clear();
         for(auto& c:cards){c.retiring=nullptr;c.previousPage.reset();c.timing={};}
         while(cards.size()>cardCount){
@@ -304,11 +350,12 @@ void App::restoreProfile(const Profile& profile,bool undo){
         weather.start(*this);
         for(const auto& e:state.extras)createCard(int(cards.size()),e.kind);
         refreshAll(false);
-        if(!resolveOverlaps(true))throw std::runtime_error("Layout does not fit this desktop");
+        if(validate&&!resolveOverlaps(true))throw std::runtime_error("Layout does not fit this desktop");
     };
-    try{load(profile);}
+    try{load(profile,true);}
     catch(...){
-        try{load(prior);}catch(...){state.stacks.clear();state.extras.resize(cards.size()-cardCount);refreshAll(false);}
+        // The prior layout may itself require the temporary small-screen fit.
+        try{load(prior,false);}catch(...){state.stacks.clear();state.extras.resize(cards.size()-cardCount);refreshAll(false);}
         if(editing)library.message(L"未能载入这套布局");
         return;
     }

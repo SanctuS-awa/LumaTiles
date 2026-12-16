@@ -6,6 +6,7 @@
 #include <dcomp.h>
 #include <wrl/client.h>
 #include <array>
+#include <memory>
 #include <string>
 struct ID2D1Factory1;
 struct ID2D1DeviceContext;
@@ -21,11 +22,11 @@ struct Frame {
     float u,v,sx,sy;
     float tw,th,adaptive,view;
     float scene,fallback,lift,contact;
-    float continuousCorner=0,highContrast=0,spare1=0,spare2=0;
+    float continuousCorner=0,highContrast=0,inkTone=0,spare2=0;
     // Drag and contact geometry in short sides of the glass, not pixels.
     float dragX=0,dragY=0,joinX=0,joinY=0;
     float joinCentre=0,joinHalf=0,joinReach=0,joinAmount=0;
-    float rainTime=0,rainAmount=0,rainSeed=0,rainPad=0;
+    float rainTime=0,rainAmount=0,rainSeed=0,solarArc=0;
     float weatherKind=0,weatherStrength=0,weatherDay=1,weatherPad=0;
     // Short, fading segments of the pointer's path in local glass units.
     // Fixed capacity keeps the swap chain free of per-frame allocations.
@@ -63,6 +64,20 @@ public:
     std::vector<Timing> times;
     unsigned frames=0, uploads=0;
 private:
+    struct Mesh {
+        Shape shape{};
+        ComPtr<ID3D11Buffer> verts,indices;
+        unsigned count=0;
+        bool matches(Shape s) const {
+            return shape.width==s.width && shape.height==s.height &&
+                   shape.radius==s.radius && shape.continuous==s.continuous;
+        }
+    };
+    struct DeviceResources;
+    std::shared_ptr<DeviceResources> resources;
+    void initDevice(bool warp);
+    Mesh meshFor(Shape shape);
+    Mesh mesh;
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
     ComPtr<IDXGIAdapter3> gpu;
@@ -79,20 +94,12 @@ private:
     ComPtr<ID2D1DeviceContext> overlay;
     ComPtr<ID3D11ShaderResourceView> meter;
     ComPtr<ID3D11UnorderedAccessView> meterOut;
-    ComPtr<ID3D11VertexShader> quad,surface;
-    ComPtr<ID3D11PixelShader> base,glass;
-    ComPtr<ID3D11ComputeShader> reduce;
-    ComPtr<ID3D11SamplerState> sampler;
-    ComPtr<ID3D11BlendState> blend;
-    ComPtr<ID3D11InputLayout> layout;
-    ComPtr<ID3D11RasterizerState> raster;
-    ComPtr<ID3D11Buffer> params,verts,indices;
+    ComPtr<ID3D11Buffer> params;
     struct Query {ComPtr<ID3D11Query> start,end,clock; unsigned id=0;};
     std::array<Query,12> queries{};
     Query* beginTiming();
     std::wstring name;
-    Shape cached{};
-    unsigned count=0,w=0,h=0;
+    unsigned w=0,h=0;
     bool canExport=false;
     HANDLE waitable=nullptr;
 };

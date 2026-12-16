@@ -6,6 +6,7 @@
 #include "WallpaperWatch.h"
 #include "WallpaperFeed.h"
 #include "Edge.h"
+#include "DesktopPower.h"
 #include "widgets/App.h"
 #include "Backdrop.h"
 #include <commctrl.h>
@@ -37,7 +38,8 @@ class App {
     static constexpr UINT trayEvent=WM_APP+10, wake=WM_APP+51;
     static constexpr UINT_PTR watch=1,refresh=2,hint=3,recover=4,dismiss=5;
     static constexpr UINT_PTR checkSource=6,reloadSource=7,sampleLayer=8;
-    static constexpr UINT_PTR retryTray=9,retryEdge=10;
+    static constexpr UINT_PTR retryTray=9,retryEdge=10,migrateStartup=11,settleDesktop=12;
+    static constexpr UINT_PTR settlePower=13;
     static constexpr DWORD flags=SWP_NOACTIVATE|SWP_NOZORDER;
     static constexpr DWORD stack=SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE;
     HWND window{},tip{};
@@ -48,7 +50,7 @@ class App {
     std::wstring folder,identity,tipText;
     bool isolated=false,stats=false,closing=false,active=false,oleDrop=false;
     NOTIFYICONDATAW tray{sizeof(tray)};
-    bool trayV4=false;
+    bool trayV4=false,migrationPending=false;
     UINT taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     Config config;
     Work work;
@@ -67,7 +69,9 @@ class App {
     luma::Backdrop background;
     std::unique_ptr<luma::Renderer> gpu;
     std::unique_ptr<DockVisual> visual;
-    bool reduced=false,contrast=false,opaque=false,locked=false,asleep=false;
+    bool reduced=false,contrast=false,opaque=false;
+    DesktopPower power;
+    HPOWERNOTIFY displayNotice{},sourceNotice{};
     bool layer=false,raised=false,full=false,policyBusy=false,manual=false;
     bool dirty=true,animating=false,modal=false,hover=false,keys=false;
     int hot=-1,focus=0,insert=-1;
@@ -88,10 +92,13 @@ class App {
     bool retried=false;
     bool wallpaperDirty=true;
     bool busy() const {return gesture||modal||insert>=0||keys;}
-    bool blocked() const {return locked||asleep||full;}
+    bool blocked() const {return power.paused()||full;}
+    void powerEvent(DesktopPower::Event event);
+    void refreshDesktop(bool settling);
     int count() const {return int(config.paths.size());}
     void preferences();
     void rebuild(bool warp);
+    void recoverGraphics(bool warp);
     void measure(HMONITOR m);
     void place(bool home=false);
     void moveWindow(POINT p);

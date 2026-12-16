@@ -19,6 +19,15 @@ int timerHit(const View& v,float x,float y){
 }
 
 void Art::countdown(){
+    const float p=v.detail.value();
+    constexpr Point anchor{84,67};
+    // The picker unfolds around the time itself. The running face keeps
+    // its ring and both controls fixed, including after a quick reversal.
+    detailLayer(*this,std::max(0.f,1.f-p*1.55f),anchor,1.f-.14f*p,0,[&]{countdownFace(false);});
+    detailLayer(*this,std::max(0.f,1.f-(1.f-p)*1.55f),anchor,.52f+.48f*p,0,[&]{countdownFace(true);});
+}
+
+void Art::countdownFace(bool picker){
     const auto& face=v.timer;
     const bool running=face.phase==TimerPhase::Running;
     const bool done=face.phase==TimerPhase::Done;
@@ -34,8 +43,8 @@ void Art::countdown(){
         focus(id,RectF(x-19,y-19,x+19,y+19),19);
         return primary?dark:v.contrast?opposite:ink;
     };
-    if(v.timerDraft>=0){
-        const int total=v.timerDraft;
+    if(picker){
+        const int total=v.timerDraft>=0?v.timerDraft:v.lastDraft;
         constexpr PCWSTR units[]={L"时",L"分",L"秒"};
         constexpr int unitsInSeconds[]={3600,60,1};
         const auto band=RoundedRect(RectF(11,54,157,87),9,9);

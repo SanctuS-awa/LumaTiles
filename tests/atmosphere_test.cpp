@@ -33,6 +33,40 @@ void mapping(){
     v.code=100;
     verify(forecastLayer(v).sky==Sky::None,"unknown code");
 }
+void lighting(){
+    WeatherView v;
+    luma::Frame f{};
+    v.day=false;
+    weatherLight(f,v,1000);
+    verify(f.weatherDay==0 && f.solarArc==0,"polar night fallback");
+    v.sunrise=6*60;v.sunset=18*60;v.localMinute=5*60+45;v.sampledAt=1000;
+    auto advance=[&](int minutes){
+        weatherLight(f,v,1000+ULONGLONG(minutes)*60000);
+    };
+    advance(0);
+    verify(f.weatherDay>0 && f.weatherDay<.5f,"dawn begins before sunrise");
+    advance(15);
+    verify(f.weatherDay==.5f && f.solarArc==-1,"sunrise edge");
+    advance(15+6*60);
+    verify(f.weatherDay==1 && f.solarArc==0,"solar noon");
+    advance(15+12*60);
+    verify(f.weatherDay==.5f && f.solarArc==1,"sunset edge");
+    advance(15+18*60);
+    verify(f.weatherDay==0 && f.solarArc==0,"city midnight");
+    v.localMinute=12*60;
+    f.weatherKind=float(Sky::Snow);
+    v.temp=-2;advance(0);
+    verify(f.rainAmount==0,"dry cold powder");
+    v.temp=0;advance(0);
+    verify(f.rainAmount>0 && f.rainAmount<1,"sunlit thaw");
+    v.temp=3;advance(0);
+    verify(f.rainAmount==1,"liquid fraction bounded");
+    v.sunrise=5;v.sunset=23*60+55;v.localMinute=23*60+59;
+    advance(0);
+    float before=f.weatherDay;
+    advance(2);
+    verify(std::abs(before-f.weatherDay)<.001f,"twilight continuity over midnight");
+}
 void response(){
     luma::Frame f{};
     f.w=350;f.h=168;f.cx=200;f.cy=100;f.tx=65;f.ty=40;f.hover=1;f.pressure=1;
@@ -63,6 +97,14 @@ void response(){
     verify(f.weatherPad==12&&f.wipeWeights[11]<1&&f.wipeWeights[11]>0,"partial recovery");
     film.submit(f,4300);
     verify(!film.count&&!f.weatherPad,"recondensation");
+    verify(!film.trace(-40,0,4350)&&!film.count,"stationary input after evaporation");
+    film.end();
+    verify(film.trace(-40,0,4400),"new visit to same point");
+    for(ULONGLONG ms=4401;ms<9500;ms+=16){
+        verify(!film.trace(-40,0,ms),"repeated input should not invalidate");
+        film.submit(f,ms);
+    }
+    verify(!film.count&&!f.weatherPad,"stationary cursor permits recondensation");
 }
 void optics(bool compact){
     const int s=compact?1:2,w=(compact?220:402)*s,h=220*s;
@@ -88,6 +130,20 @@ void optics(bool compact){
         gpu.localScene(f,shape,wall,out);
         verify(out!=base,"missing weather layer");
         const auto sample=out;
+        if(sky==1){
+            auto dusk=f;dusk.weatherDay=.5f;dusk.solarArc=1;
+            gpu.localScene(dusk,shape,wall,out);
+            verify(sample!=out,"dusk color");
+            const auto evening=out;
+            dusk.solarArc=-1;
+            gpu.localScene(dusk,shape,wall,out);
+            verify(out!=evening,"opposite dawn and dusk directions");
+        }
+        if(sky==4){
+            auto melt=f;melt.rainAmount=1.f;
+            gpu.localScene(melt,shape,wall,out);
+            verify(out!=sample,"warm snow should melt");
+        }
         if(sky==6){
             const int mid=h/2*w+w/2;
             Condensation film;
@@ -132,6 +188,6 @@ void optics(bool compact){
 }
 }
 int main(){
-    mapping();response();optics(true);optics(false);
+    mapping();lighting();response();optics(true);optics(false);
     std::puts("Atmosphere, condensation, static light and press parallax passed.");
 }

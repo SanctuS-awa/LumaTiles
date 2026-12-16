@@ -128,7 +128,7 @@ void App::anchor(luma::edge::Surface::Side edgeSide){
     changed();place(true);
 }
 void App::showSettings(){
-    if(modal||desk.modal||locked||asleep)return;
+    if(modal||desk.modal||power.paused())return;
     cancel();
     if(!panel.show())notify(L"无法打开设置窗口。");
 }

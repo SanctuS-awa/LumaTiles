@@ -2,6 +2,7 @@
 #include <d2d1_1.h>
 #include <stdexcept>
 #include <cstdio>
+#include <utility>
 #include "QuadVS.inc"
 #include "SurfaceVS.inc"
 #include "MeterCS.inc"
@@ -12,45 +13,22 @@ void check(HRESULT hr){
     if(FAILED(hr)){ char text[48]; sprintf_s(text,"Graphics error 0x%08X",unsigned(hr)); throw std::runtime_error(text); }
 }
 
-Renderer::Renderer(HWND window,bool warp,Renderer* shared){
+// Accessed on the immediate context's thread. A new device starts with
+// its own pipeline and empty mesh cache, including after device loss.
+struct Renderer::DeviceResources {
     ComPtr<IDXGIFactory6> factory;
-    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
-    D3D_FEATURE_LEVEL fl=D3D_FEATURE_LEVEL_11_0;
-    auto create=[&](IDXGIAdapter* a,D3D_DRIVER_TYPE driver){
-        return D3D11CreateDevice(a,driver,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,&fl,1,
-            D3D11_SDK_VERSION,dev.ReleaseAndGetAddressOf(),nullptr,ctx.ReleaseAndGetAddressOf());
-    };
-    if(shared){
-        dev=shared->dev;
-        ctx=shared->ctx;
-    }else if(!warp){
-        for(UINT i=0;;i++){
-            ComPtr<IDXGIAdapter1> a;
-            if(FAILED(factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_MINIMUM_POWER,IID_PPV_ARGS(&a)))) break;
-            DXGI_ADAPTER_DESC1 info{}; a->GetDesc1(&info);
-            if(!(info.Flags&DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(create(a.Get(),D3D_DRIVER_TYPE_UNKNOWN))) break;
-        }
-    }
-    if(!dev) check(create(nullptr,D3D_DRIVER_TYPE_WARP));
-    ComPtr<IDXGIDevice> dx; check(dev.As(&dx));
-    ComPtr<IDXGIAdapter> adapter; check(dx->GetAdapter(&adapter)); check(adapter.As(&gpu));
-    DXGI_ADAPTER_DESC desc{}; check(gpu->GetDesc(&desc)); name=desc.Description; luid=desc.AdapterLuid;
-    if(window){
-        DXGI_SWAP_CHAIN_DESC1 sc{};
-        sc.Width=sc.Height=16; sc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
-        sc.SampleDesc.Count=1; sc.BufferCount=2; sc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        sc.Scaling=DXGI_SCALING_STRETCH; sc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        sc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED; sc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        ComPtr<IDXGISwapChain1> initial;
-        check(factory->CreateSwapChainForComposition(dev.Get(),&sc,nullptr,&initial));
-        check(initial.As(&chain)); check(chain->SetMaximumFrameLatency(1));
-        check(DCompositionCreateDevice(dx.Get(),IID_PPV_ARGS(&compositor)));
-        check(compositor->CreateTargetForHwnd(window,TRUE,&target));
-        check(compositor->CreateVisual(&root));
-        check(root->SetContent(chain.Get())); check(target->SetRoot(root.Get()));
-        check(compositor->Commit());
-    }
+    ComPtr<ID3D11VertexShader> quad,surface;
+    ComPtr<ID3D11PixelShader> base,glass;
+    ComPtr<ID3D11ComputeShader> reduce;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11BlendState> blend;
+    ComPtr<ID3D11InputLayout> layout;
+    ComPtr<ID3D11RasterizerState> raster;
+    std::array<Mesh,2> cards;
+    void prepare(ID3D11Device* dev);
+};
 
+void Renderer::DeviceResources::prepare(ID3D11Device* dev){
     check(dev->CreateVertexShader(QuadVSCode,sizeof QuadVSCode,nullptr,&quad));
     check(dev->CreateVertexShader(SurfaceVSCode,sizeof SurfaceVSCode,nullptr,&surface));
     check(dev->CreateComputeShader(MeterCSCode,sizeof MeterCSCode,nullptr,&reduce));
@@ -65,8 +43,6 @@ Renderer::Renderer(HWND window,bool warp,Renderer* shared){
     sample.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR; sample.MaxLOD=D3D11_FLOAT32_MAX;
     sample.ComparisonFunc=D3D11_COMPARISON_NEVER;
     check(dev->CreateSamplerState(&sample,&sampler));
-    D3D11_BUFFER_DESC cb{}; cb.ByteWidth=sizeof(Frame); cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-    check(dev->CreateBuffer(&cb,nullptr,&params));
     D3D11_BLEND_DESC mix{};
     mix.RenderTarget[0]={TRUE,D3D11_BLEND_ONE,D3D11_BLEND_INV_SRC_ALPHA,D3D11_BLEND_OP_ADD,
         D3D11_BLEND_ONE,D3D11_BLEND_INV_SRC_ALPHA,D3D11_BLEND_OP_ADD,D3D11_COLOR_WRITE_ENABLE_ALL};
@@ -74,6 +50,56 @@ Renderer::Renderer(HWND window,bool warp,Renderer* shared){
     D3D11_RASTERIZER_DESC rasterDesc{};
     rasterDesc.FillMode=D3D11_FILL_SOLID; rasterDesc.CullMode=D3D11_CULL_NONE; rasterDesc.DepthClipEnable=TRUE;
     check(dev->CreateRasterizerState(&rasterDesc,&raster));
+}
+void Renderer::initDevice(bool warp){
+    resources=std::make_shared<DeviceResources>();
+    auto& factory=resources->factory;
+    check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    D3D_FEATURE_LEVEL fl=D3D_FEATURE_LEVEL_11_0;
+    auto create=[&](IDXGIAdapter* a,D3D_DRIVER_TYPE driver){
+        return D3D11CreateDevice(a,driver,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,&fl,1,
+            D3D11_SDK_VERSION,dev.ReleaseAndGetAddressOf(),nullptr,ctx.ReleaseAndGetAddressOf());
+    };
+    if(!warp){
+        for(UINT i=0;;i++){
+            ComPtr<IDXGIAdapter1> a;
+            if(FAILED(factory->EnumAdapterByGpuPreference(i,DXGI_GPU_PREFERENCE_MINIMUM_POWER,IID_PPV_ARGS(&a)))) break;
+            DXGI_ADAPTER_DESC1 info{}; a->GetDesc1(&info);
+            if(!(info.Flags&DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(create(a.Get(),D3D_DRIVER_TYPE_UNKNOWN))) break;
+        }
+    }
+    if(!dev) check(create(nullptr,D3D_DRIVER_TYPE_WARP));
+    ComPtr<IDXGIDevice> dx; check(dev.As(&dx));
+    ComPtr<IDXGIAdapter> adapter; check(dx->GetAdapter(&adapter)); check(adapter.As(&gpu));
+    DXGI_ADAPTER_DESC desc{}; check(gpu->GetDesc(&desc)); name=desc.Description; luid=desc.AdapterLuid;
+    resources->prepare(dev.Get());
+}
+
+Renderer::Renderer(HWND window,bool warp,Renderer* shared){
+    if(shared){
+        dev=shared->dev; ctx=shared->ctx; gpu=shared->gpu;
+        name=shared->name; luid=shared->luid;
+        resources=shared->resources;
+    }else initDevice(warp);
+    if(window){
+        DXGI_SWAP_CHAIN_DESC1 sc{};
+        sc.Width=sc.Height=16; sc.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        sc.SampleDesc.Count=1; sc.BufferCount=2; sc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        sc.Scaling=DXGI_SCALING_STRETCH; sc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        sc.AlphaMode=DXGI_ALPHA_MODE_PREMULTIPLIED; sc.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        ComPtr<IDXGISwapChain1> initial;
+        check(resources->factory->CreateSwapChainForComposition(dev.Get(),&sc,nullptr,&initial));
+        check(initial.As(&chain)); check(chain->SetMaximumFrameLatency(1));
+        ComPtr<IDXGIDevice> dx; check(dev.As(&dx));
+        check(DCompositionCreateDevice(dx.Get(),IID_PPV_ARGS(&compositor)));
+        check(compositor->CreateTargetForHwnd(window,TRUE,&target));
+        check(compositor->CreateVisual(&root));
+        check(root->SetContent(chain.Get())); check(target->SetRoot(root.Get()));
+        check(compositor->Commit());
+    }
+
+    D3D11_BUFFER_DESC cb{}; cb.ByteWidth=sizeof(Frame); cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+    check(dev->CreateBuffer(&cb,nullptr,&params));
     D3D11_TEXTURE2D_DESC m{};
     m.Width=m.Height=m.ArraySize=m.MipLevels=m.SampleDesc.Count=1;
     m.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -163,30 +189,43 @@ Renderer::Query* Renderer::beginTiming(){
     q.id=frames+1;ctx->Begin(q.clock.Get());ctx->End(q.start.Get());
     return &q;
 }
+Renderer::Mesh Renderer::meshFor(Shape shape){
+    // Square and wide cards share the same two solutions at every DPI.
+    // Each window holds its own references, so eviction cannot invalidate a draw.
+    auto& cards=resources->cards;
+    if(shape.continuous)
+        for(const auto& entry:cards)if(entry.matches(shape))return entry;
+    Surface geometry(shape,shape.continuous?144:84);
+    Mesh next;
+    next.shape=shape;
+    next.count=UINT(geometry.indices.size());
+    auto upload=[&](const auto& data,UINT flags,ComPtr<ID3D11Buffer>& out){
+        D3D11_BUFFER_DESC d{}; d.ByteWidth=UINT(data.size()*sizeof(data[0]));
+        d.Usage=D3D11_USAGE_IMMUTABLE; d.BindFlags=flags;
+        D3D11_SUBRESOURCE_DATA init{data.data(),0,0};
+        check(dev->CreateBuffer(&d,&init,out.GetAddressOf()));
+    };
+    upload(geometry.vertices,D3D11_BIND_VERTEX_BUFFER,next.verts);
+    upload(geometry.indices,D3D11_BIND_INDEX_BUFFER,next.indices);
+    ++uploads;
+    if(shape.continuous){
+        cards[1]=std::move(cards[0]);
+        cards[0]=next;
+    }
+    return next;
+}
 void Renderer::draw(Frame f,Shape shape,ID3D11ShaderResourceView* source){
     // Geometry alone selects the boundary. All surfaces share the optical path.
     f.continuousCorner=shape.continuous?1.f:0.f;
-    if(shape.width!=cached.width || shape.height!=cached.height || shape.radius!=cached.radius ||
-       shape.continuous!=cached.continuous){
-        Surface mesh(shape,shape.continuous?144:84);
-        auto upload=[&](const auto& data,UINT flags,ComPtr<ID3D11Buffer>& out){
-            D3D11_BUFFER_DESC d{}; d.ByteWidth=UINT(data.size()*sizeof(data[0]));
-            d.Usage=D3D11_USAGE_IMMUTABLE; d.BindFlags=flags;
-            D3D11_SUBRESOURCE_DATA init{data.data(),0,0};
-            check(dev->CreateBuffer(&d,&init,out.ReleaseAndGetAddressOf()));
-        };
-        upload(mesh.vertices,D3D11_BIND_VERTEX_BUFFER,verts);
-        upload(mesh.indices,D3D11_BIND_INDEX_BUFFER,indices);
-        count=UINT(mesh.indices.size()); cached=shape; ++uploads;
-    }
+    if(!mesh.matches(shape))mesh=meshFor(shape);
     canExport=f.scene>0;
     Query* q=beginTiming();
     ctx->UpdateSubresource(params.Get(),0,nullptr,&f,0,0);
     ctx->VSSetConstantBuffers(0,1,params.GetAddressOf());
     ctx->PSSetConstantBuffers(0,1,params.GetAddressOf());
     ctx->CSSetConstantBuffers(0,1,params.GetAddressOf());
-    ctx->CSSetShader(reduce.Get(),nullptr,0);
-    ctx->CSSetSamplers(0,1,sampler.GetAddressOf());
+    ctx->CSSetShader(resources->reduce.Get(),nullptr,0);
+    ctx->CSSetSamplers(0,1,resources->sampler.GetAddressOf());
     ctx->CSSetShaderResources(0,1,&source);
     ctx->CSSetUnorderedAccessViews(0,1,meterOut.GetAddressOf(),nullptr);
     ctx->Dispatch(1,1,1);
@@ -194,23 +233,23 @@ void Renderer::draw(Frame f,Shape shape,ID3D11ShaderResourceView* source){
     ID3D11ShaderResourceView* clear[2]={};
     ctx->CSSetShaderResources(0,1,clear);
     D3D11_VIEWPORT vp{0,0,float(w),float(h),0,1};
-    ctx->RSSetState(raster.Get()); ctx->RSSetViewports(1,&vp);
+    ctx->RSSetState(resources->raster.Get()); ctx->RSSetViewports(1,&vp);
     ctx->OMSetRenderTargets(1,output.GetAddressOf(),nullptr);
     ctx->OMSetBlendState(nullptr,nullptr,~0u);
     ID3D11ShaderResourceView* textures[]={source,meter.Get()};
     ctx->PSSetShaderResources(0,2,textures);
-    ctx->PSSetSamplers(0,1,sampler.GetAddressOf());
+    ctx->PSSetSamplers(0,1,resources->sampler.GetAddressOf());
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->IASetInputLayout(nullptr);
-    ctx->VSSetShader(quad.Get(),nullptr,0);ctx->PSSetShader(base.Get(),nullptr,0);
+    ctx->VSSetShader(resources->quad.Get(),nullptr,0);ctx->PSSetShader(resources->base.Get(),nullptr,0);
     ctx->Draw(3,0);
-    ctx->OMSetBlendState(blend.Get(),nullptr,~0u);
-    ctx->IASetInputLayout(layout.Get());
+    ctx->OMSetBlendState(resources->blend.Get(),nullptr,~0u);
+    ctx->IASetInputLayout(resources->layout.Get());
     UINT stride=sizeof(Vertex),offset=0;
-    ctx->IASetVertexBuffers(0,1,verts.GetAddressOf(),&stride,&offset);
-    ctx->IASetIndexBuffer(indices.Get(),DXGI_FORMAT_R32_UINT,0);
-    ctx->VSSetShader(surface.Get(),nullptr,0); ctx->PSSetShader(glass.Get(),nullptr,0);
-    ctx->DrawIndexed(count,0,0);
+    ctx->IASetVertexBuffers(0,1,mesh.verts.GetAddressOf(),&stride,&offset);
+    ctx->IASetIndexBuffer(mesh.indices.Get(),DXGI_FORMAT_R32_UINT,0);
+    ctx->VSSetShader(resources->surface.Get(),nullptr,0); ctx->PSSetShader(resources->glass.Get(),nullptr,0);
+    ctx->DrawIndexed(mesh.count,0,0);
     ctx->PSSetShaderResources(0,2,clear);
     ctx->OMSetRenderTargets(0,nullptr,nullptr);
     if(q){ctx->End(q->end.Get());ctx->End(q->clock.Get());}

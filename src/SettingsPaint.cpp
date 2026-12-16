@@ -98,6 +98,7 @@ SettingsWindow::SettingsWindow(App& owner):app(owner){}
 SettingsWindow::~SettingsWindow()=default;
 
 void SettingsWindow::resetGraphics(){
+    live.renderer.reset();
     rail={};preview={};knob={};railBase.clear();schemeArt.clear();
     if(ready)RedrawWindow(hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
 }
@@ -106,8 +107,8 @@ void SettingsWindow::release(){
     if(smallIcon.image)SendMessageW(hwnd,WM_SETICON,ICON_SMALL,0);
     smallIcon.image.reset();
     logo.image.reset();
-    for(auto& f:{body,heading,smallFont,captionFont,glyph,titleFont,brand,digits,symbol})if(f)DeleteObject(f);
-    body=heading=smallFont=captionFont=glyph=titleFont=brand=digits=symbol=nullptr;
+    for(auto& f:{body,heading,smallFont,captionFont,glyph,titleFont,brand,symbol})if(f)DeleteObject(f);
+    body=heading=smallFont=captionFont=glyph=titleFont=brand=symbol=nullptr;
     if(listBrush)DeleteObject(listBrush);
     listBrush=nullptr;
     if(editBrush)DeleteObject(editBrush);
@@ -183,7 +184,6 @@ void SettingsWindow::appearance(){
     font(heading,14,FW_BOLD);
     font(titleFont,19,FW_BOLD);
     font(brand,16,FW_SEMIBOLD,L"Segoe UI");
-    font(digits,31,FW_SEMIBOLD,L"Segoe UI Variable Display");
     font(smallFont,11,FW_NORMAL);
     font(captionFont,12,FW_NORMAL);
     font(glyph,15,FW_NORMAL,L"Segoe Fluent Icons");
@@ -278,9 +278,8 @@ void SettingsWindow::drawRail(HDC dc,int left,int top){
     }
 }
 
-void SettingsWindow::drawPreview(HDC dc,RECT bounds,int id){
-    const bool clock=id==ClockPreview;
-    const int radiusPx=px(clock?itemRadius:groupRadius);
+void SettingsWindow::drawDockPreview(HDC dc,RECT bounds){
+    const int radiusPx=px(groupRadius);
     auto& p=preview;
     const auto& c=colors;
     const int w=bounds.right,h=bounds.bottom;
@@ -289,7 +288,7 @@ void SettingsWindow::drawPreview(HDC dc,RECT bounds,int id){
         p.source=settingsArt(w,h,dark);
     }
     const auto& cfg=app.config;
-    if(!clock&&cfg.hidden){
+    if(cfg.hidden){
         fill(dc,bounds,c.canvas);
         if(contrast)roundBox(dc,bounds,radiusPx,c.card,c.line);
         else{
@@ -319,22 +318,19 @@ void SettingsWindow::drawPreview(HDC dc,RECT bounds,int id){
     int count=std::min(app.count(),7);
     float scale=.74f*scaleOf(DockSize)/100.f;
     int pitch=int(std::lround(px(54)*scale));
-    const int wide=clock?px(119):(count?pitch*count+px(24):px(186));
-    const int high=clock?px(71):int(std::lround(px(68)*scale));
-    int x=(w-wide)/2,y=(h-high)/2;
-    if(!clock){
-        x=px(18)+int(std::lround((w-wide-2*px(18))*(drag.active?drag.x:cfg.x)));
-        y=px(18)+int(std::lround((h-high-2*px(18))*(drag.active?drag.y:cfg.y)));
-    }
+    const int wide=count?pitch*count+px(24):px(186);
+    const int high=int(std::lround(px(68)*scale));
+    const int x=px(18)+int(std::lround((w-wide-2*px(18))*(drag.active?drag.x:cfg.x)));
+    const int y=px(18)+int(std::lround((h-high-2*px(18))*(drag.active?drag.y:cfg.y)));
     RECT lens{x,y,x+wide,y+high};
-    const int radius=clock?px(22):int(std::lround(px(20)*scale));
+    const int radius=int(std::lround(px(20)*scale));
     prepare(p,lens,radius,force.x,touch);
     if(app.desk.test){
         const auto value=std::lround(p.pressure*100.f);
-        if(value)SetPropW(child(id),L"GlassPressure",HANDLE(INT_PTR(value)));
-        else RemovePropW(child(id),L"GlassPressure");
+        if(value)SetPropW(child(DockPreview),L"GlassPressure",HANDLE(INT_PTR(value)));
+        else RemovePropW(child(DockPreview),L"GlassPressure");
     }
-    fill(dc,bounds,clock?c.card:c.canvas);
+    fill(dc,bounds,c.canvas);
     if(contrast)roundBox(dc,bounds,radiusPx,c.canvas,c.line);
     else roundBox(dc,bounds,radiusPx,0,CLR_INVALID,p.simplified?&p.source:&p.pixels);
     if(p.simplified)roundBox(dc,lens,radius,c.card,c.line);
@@ -346,14 +342,7 @@ void SettingsWindow::drawPreview(HDC dc,RECT bounds,int id){
         }
         label(dc,box,font,ink,text,DT_CENTER);
     };
-    if(clock){
-        SYSTEMTIME time{};GetLocalTime(&time);
-        wchar_t large[16]{},date[48]{};
-        swprintf_s(large,L"%02d:%02d",time.wHour,time.wMinute);
-        swprintf_s(date,L"%d月%d日 星期%c",time.wMonth,time.wDay,L"日一二三四五六"[time.wDayOfWeek]);
-        centered({x,y+px(4),x+wide,y+px(43)},digits,large);
-        centered({x,y+px(42),x+wide,y+px(61)},smallFont,date);
-    }else if(count){
+    if(count){
         int d=int(std::lround(px(40)*scale));
         for(int i=0;i<count;++i){
             const auto item=app.artwork.find(cfg.paths[i]);
@@ -409,7 +398,7 @@ void SettingsWindow::draw(HDC dc){
         const HICON mark=logo.image?logo.image.get():LoadIconW(app.instance,MAKEINTRESOURCEW(101));
         DrawIconEx(out,px(28),px(106),mark,px(41),px(41),0,nullptr,DI_NORMAL);
         text(79,103,129,24,L"LumaTiles",brand,c.ink);
-        text(79,126,131,20,L"版本 0.1.4",captionFont,c.muted);
+        text(79,126,131,20,L"版本 0.2.0",captionFont,c.muted);
     }else{
         text(30,107,168,30,matches?L"搜索结果":L"没有匹配的设置",heading,c.ink);
         if(!matches)text(30,137,170,24,L"试试“壁纸”或“隐藏”",captionFont,c.muted);
@@ -431,6 +420,7 @@ void SettingsWindow::draw(HDC dc){
         divider(179);
         row(206,L"强调色");
         text(250,240,400,30,L"液态玻璃",heading,c.ink);
+        label(out,rect(524,240,280,30),captionFont,c.muted,clockDown?L"正在预览调整前的材质":L"按住时钟，对比调整前的材质",DT_RIGHT);
         group(271,132);
         text(503,288,236,28,app.opaque?L"统一材质 · 简化显示":L"统一材质",body,c.ink);
         label(out,rect(690,288,98,28),body,c.muted,std::to_wstring(scaleOf(Material))+L"%",DT_RIGHT);
@@ -469,35 +459,17 @@ void SettingsWindow::draw(HDC dc){
     }else if(widgetPane!=General){
         drawWidgetPane(out);
     }else{
-        text(250,68,182,30,!app.desk.awake?L"小组件未能启动":
+        text(250,63,132,30,!app.desk.awake?L"组件未能启动":
              editingDesktop?L"正在编辑桌面":s.desktopHidden?L"已暂时隐藏":L"在桌面上显示",heading,c.ink);
-        group(103,228);
-        for(const auto& item:widgetRows)if(item.index)divider(item.mid-(item.index==1?38:19),52);
-        constexpr int detailX=388;
-        text(300,183,190,30,L"提醒事项勾选色",captionFont,c.muted);
-        if(s.stacked(5))text(476,259,252,30,L"低电量或接通电源时显示电池",captionFont,c.muted);
-        text(411,297,81,30,app.desk.music.summary(app.desk),captionFont,c.muted);
-        text(498,297,60,30,L"在线歌词",captionFont,c.muted);
-        const int weatherIndex=weatherPage();
-        const auto& weatherCard=app.desk.cards[weatherIndex];
-        const auto& weather=weatherCard.view.weather;
-        std::wstring status=weatherCard.city();
-        if(!s.slot(weatherIndex).visible)status+=L" · 已暂停";
-        else if(weather.loading)status+=L" · 查询中";
-        else if(weather.valid)status+=L" · "+std::to_wstring(weather.temp)+L" °C";
-        if(!weatherCard.city().empty())text(detailX,221,104,30,status,captionFont,c.muted);
-        if(!weather.error.empty() && s.slot(weatherIndex).visible)
-            text(251,332,536,26,weather.error,captionFont,c.danger);
-        else if(!weatherCard.city().empty() && weatherCard.weather.deferRefresh && !weather.valid)
-            text(251,332,536,26,L"天气将在手动刷新后更新",captionFont,c.muted);
-        else text(251,332,550,26,editingDesktop?L"拖动卡片来排列，点左上角移除，点右下角调尺寸。":
-            s.desktopHidden?L"恢复显示后会保留上面的选择。":L"点组件名称设置尺寸、叠放、材质与文字颜色。",captionFont,c.muted);
-        text(250,355,200,30,L"样式与布局",heading,c.ink);
-        group(395,184);
-        scaleRow(418,widgets::Size,L"整体缩放");divider(442);
-        row(465,L"文字颜色");divider(489);
-        row(512,L"锁定位置");divider(534);
-        row(556,L"登录 Windows 后自动启动");
+        group(99,304);
+        for(int i=1;i<int(std::size(widgetRows));++i)divider(99+38*i,52);
+        group(418,152);
+        scaleRow(437,widgets::Size,L"整体缩放");divider(456);
+        row(475,L"文字颜色");divider(494);
+        row(513,L"锁定位置");divider(532);
+        row(551,L"登录 Windows 后自动启动");
+        if(loginMode!=startup::Mode::Off)
+            text(568,539,167,24,loginMode==startup::Mode::Logon?L"通过任务计划程序":L"由 Windows 安排",captionFont,c.muted);
     }
     if(dropping && page!=Apps){
         roundBox(out,rect(contentX,555,contentW,30),px(14),c.tint);
@@ -605,15 +577,17 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
     auto box=r;
     const auto pos=std::find_if(controls.begin(),controls.end(),[&](const auto& b){return b.hwnd==control;});
     if(kind==Style::Disclosure){
-        const auto& item=widgetRows[id-Component];
+        const int row=id>=PersonalRow?5+id-PersonalRow:id-Component;
+        const auto& item=widgetRows[row];
         fill(out,r,c.card);
         if(over||pressed)roundBox(out,box,px(9),c.ink,CLR_INVALID,nullptr,pressed?30:14);
         badge(out,rect(5,5,24,24),item.hue,item.icon,symbol,contrast);
-        auto name=rect(41,0,pos->w-62,34);
-        label(out,name,body,over?c.accent:c.ink,app.desk.displayTitle(item.index,item.title));
+        auto name=rect(41,0,174,34);
+        label(out,name,body,over?c.accent:c.ink,item.title);
+        label(out,rect(215,0,pos->w-248,34),captionFont,c.muted,rowSummary(row),DT_RIGHT);
         label(out,rect(pos->w-22,0,20,34),symbol,over?c.accent:c.muted,L"\uE76C",DT_CENTER);
     }else if(kind==Style::Calendar)drawDateGrid(control,out);
-    else if(kind==Style::Preview)drawPreview(out,r,id);
+    else if(kind==Style::Preview)drawDockPreview(out,r);
     else if(kind==Style::Scheme)drawScheme(out,r,id,on,over);
     else if(kind==Style::Slider)drawSlider(out,r,control,over);
     else if(kind==Style::Tint){
@@ -716,7 +690,7 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
             roundBox(out,box,radius,contrast?c.accent:dark?RGB(109,109,114):c.card);
         }
         const auto ink=!enabled?c.off:on&&contrast?c.onAccent:c.ink;
-        if(id>=WidthChoice&&id<WidthChoice+6){
+        if(widthRow(id)>=0){
             const bool wide=(id-WidthChoice)%2;
             auto shape=rect(wide?21:26,8,wide?23:12,12);
             auto color=on&&!contrast?c.accent:ink;
@@ -729,7 +703,7 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
     }else{
         const bool outside=id==AddShell||id==AddFile||id==Up||id==Down||id==Unpin||id==widgets::Show||
             id==widgets::ToggleAll||id==widgets::Reset||id==widgets::WeatherInfo||id==Reveal||
-            id==FinishEditing||id==widgets::EditDesktop||id==Undo||id==DetailBack||id==DetailWeatherInfo;
+            id==FinishEditing||id==widgets::EditDesktop||id==Undo||id==DetailBack||id==DetailWeatherInfo||id==Compare;
         const auto ground=outside?c.canvas:c.card;
         fill(out,r,ground);
         auto ink=kind==Style::Danger?c.danger:c.ink;
@@ -737,7 +711,7 @@ void SettingsWindow::drawButton(HWND control,Style kind,HDC dc){
             box.left+=px(8);
             label(out,box,captionFont,over?c.accent:c.muted,title);
         }else{
-            bool primary=kind==Style::Primary&&enabled;
+            bool primary=(kind==Style::Primary||id==Compare&&live.comparing)&&enabled;
             if(primary)ink=c.onAccent;
             InflateRect(&box,-px(1),-px(2));
             if(pressed)OffsetRect(&box,0,px(1));
@@ -824,13 +798,39 @@ LRESULT CALLBACK SettingsWindow::controlProc(HWND w,UINT msg,WPARAM wp,LPARAM lp
     if(msg==WM_PAINT || msg==WM_PRINTCLIENT){
         PAINTSTRUCT ps{};
         HDC dc=msg==WM_PAINT?BeginPaint(w,&ps):HDC(wp);
-        if(listBox)panel.drawEmpty(dc);
+        const int id=GetDlgCtrlID(w);
+        if(id==TilePreview||id==ClockPreview){
+            RECT area{};GetClientRect(w,&area);
+            if(msg==WM_PRINTCLIENT||!panel.drawLivePreview(w,area)){
+                fill(dc,area,panel.colors.field);
+                label(dc,area,panel.captionFont,panel.colors.muted,
+                    msg==WM_PRINTCLIENT?L"桌面预览":L"预览暂不可用",DT_CENTER);
+            }
+        }else if(listBox)panel.drawEmpty(dc);
         else panel.drawButton(w,Style(code),dc);
         if(msg==WM_PAINT)EndPaint(w,&ps);
         return 0;
     }
     if(msg==WM_ERASEBKGND)return 1;
     if(!listBox){
+        const int controlId=GetDlgCtrlID(w);
+        if(controlId==TilePreview||controlId==Compare){
+            if(msg==WM_SETCURSOR){SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
+            if(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONDBLCLK){
+                SetFocus(w);SetCapture(w);
+                if(GetCapture()==w)panel.comparePreview(true);
+                return 0;
+            }
+            if((msg==WM_KEYDOWN||msg==WM_KEYUP)&&(wp==VK_SPACE||wp==VK_RETURN)){
+                if(msg==WM_KEYUP||!(lp&(1LL<<30)))panel.comparePreview(msg==WM_KEYDOWN);
+                return 0;
+            }
+            if(msg==WM_LBUTTONUP||msg==WM_CANCELMODE||msg==WM_CAPTURECHANGED||msg==WM_KILLFOCUS){
+                panel.comparePreview(false);
+                if(msg==WM_LBUTTONUP)return 0;
+            }
+            if(controlId==TilePreview)return DefSubclassProc(w,msg,wp,lp);
+        }
         if(Style(code)==Style::Switch){
             auto& t=panel.toggle;
             if(msg==WM_LBUTTONDOWN){
@@ -926,6 +926,7 @@ LRESULT CALLBACK SettingsWindow::controlProc(HWND w,UINT msg,WPARAM wp,LPARAM lp
                 if(msg==WM_LBUTTONDOWN){
                     SetFocus(w);SetCapture(w);
                     panel.clockDown=GetCapture()==w;
+                    InvalidateRect(panel.hwnd,nullptr,FALSE);
                     if(panel.app.desk.test)SetPropW(w,L"PreviewGrab",HANDLE(INT_PTR(panel.clockDown?1:2)));
                     panel.touch={pt.x-(lens.left+lens.right)/2,pt.y-(lens.top+lens.bottom)/2};
                     panel.animate();return 0;
@@ -941,6 +942,7 @@ LRESULT CALLBACK SettingsWindow::controlProc(HWND w,UINT msg,WPARAM wp,LPARAM lp
                 if(panel.clockDown&&(msg==WM_LBUTTONUP||msg==WM_KILLFOCUS||msg==WM_CANCELMODE||
                                      msg==WM_CAPTURECHANGED)){
                     panel.clockDown=false;
+                    InvalidateRect(panel.hwnd,nullptr,FALSE);
                     if(panel.app.desk.test)SetPropW(w,L"PreviewGrab",HANDLE(INT_PTR(msg)));
                     if(GetCapture()==w)ReleaseCapture();
                     panel.animate();

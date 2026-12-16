@@ -2,14 +2,33 @@
 #include "Widgets.h"
 #include <cmath>
 #include <algorithm>
+#include <string_view>
 namespace widgets {
 inline constexpr int margin=26;
 inline int px(float v){return int(std::lround(v));}
+namespace display {
+inline bool borrowed(const Slot& slot,std::wstring_view device){
+    return slot.placed&&!slot.monitor.empty()&&slot.monitor!=device;
+}
+}
 struct Layout {
     RECT work{};
     float scale=1;
     int w=0,h=0,pad=0;
     bool wideCalendar=false,clockBeside=false,paired=false;
+    bool temporary=false; // A display fallback, never part of the saved Slot.
+    bool wasTemporary=false; // Before the most recent place() for a size change.
+    bool preserveAnchor(const Slot& slot,std::wstring_view device) const {
+        return temporary||display::borrowed(slot,device);
+    }
+    Layout scaledTo(float value) const {
+        auto result=*this;
+        result.scale=value;
+        result.w=px(value*(w>h?wide:side));
+        result.h=px(value*side);
+        result.pad=px(value*margin);
+        return result;
+    }
     int width() const {return w+2*pad;}
     int height() const {return h+2*pad;}
     int xRange() const {return std::max(0,int(work.right-work.left)-w);}
@@ -47,6 +66,8 @@ struct Layout {
                 if(place(group.members[group.active]))return found;
             }
         }
+        for(int i=cardCount;i<cardCount+int(state.extras.size());++i)
+            if(personalKind(state.kindAt(i))&&place(i))return found;
         return position(int(state.kindAt(index)),state.slot(index));
     }
     POINT position(int index,const Slot& slot) const {

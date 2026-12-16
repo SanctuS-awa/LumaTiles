@@ -1,4 +1,5 @@
 #include "../src/widgets/Elastic.h"
+#include "../src/widgets/WidgetArt.h"
 #include "../src/Presentation.h"
 #include <cstdio>
 #include <cstdlib>
@@ -55,6 +56,60 @@ void contactPath(){
     check(!active.tick(a,.016f,false)&&a.joinAmount==0&&!active.partner,"cancel clears force");
 }
 
+void revealPath(){
+    using widgets::Reveal;
+    for(float dt:{1.f/30,1.f/60,1.f/144}){
+        Reveal r;
+        luma::Frame rest{},f{};
+        rest.w=350;rest.h=168;rest.cx=201;rest.cy=110;rest.radius=27;
+        auto settle=[&](bool remove){
+            for(int i=0;i<100;++i){
+                f=rest;
+                if(!r.tick(f,dt,false,remove))return;
+            }
+            check(false,"reveal failed to stop");
+        };
+        r.appear(false);f=rest;
+        check(r.tick(f,dt,false,false)&&r.zoom<.92f&&f.cy>rest.cy,"reveal from below");
+        check(equalWithin(f.w/rest.w,f.h/rest.h)&&equalWithin(f.h/rest.h,f.radius/rest.radius),
+              "uniform text and glass geometry");
+        settle(false);
+        check(r.zoom==1&&f.cx==rest.cx&&f.cy==rest.cy,"reveal returns to exact geometry");
+        settle(true);
+        check(equalWithin(f.cx-f.w*.5f,26)&&equalWithin(f.cy-f.h*.5f,26)&&r.zoom<.95f,
+              "minus pulls towards fixed button");
+        settle(false);
+        check(r.zoom==1&&f.w==rest.w,"cancelled removal springs back");
+        for(bool right:{false,true})for(bool expanding:{false,true}){
+            rest.w=expanding?350.f:168.f;rest.cx=26+rest.w*.5f;
+            r.resize(expanding,right);
+            f=rest;
+            check(r.tick(f,dt,false,false)&&(expanding?r.zoom<1:r.zoom>1),"resize direction");
+            const float edge=right?.5f:-.5f;
+            check(equalWithin(f.cx+f.w*edge,rest.cx+rest.w*edge),"anchored resize");
+            check(f.cx-f.w*.5f>0&&f.cx+f.w*.5f<rest.w+52,"resize stays in margin");
+            settle(false);
+        }
+        r.appear(true);f=rest;
+        check(!r.tick(f,dt,true,true,.5f)&&r.zoom==1&&f.w==rest.w&&f.cx==rest.cx,
+              "reduced motion cancels every reveal");
+    }
+    float peak=0;
+    widgets::PageTurn turn;
+    turn.target(0,{},7,1);
+    turn.progress=.38f;
+    turn.target(7,{},0,-1);
+    check(equalWithin(turn.position(),-.38f)&&turn.leaving.size()==1&&
+          equalWithin(turn.leaving.front().start,.62f),"reversing a wheel gesture preserves both layers");
+    turn.progress=.5f;
+    turn.target(0,{},9,1);
+    check(turn.leaving.size()==2&&equalWithin(turn.leaving.back().start,-.19f)&&
+          equalWithin(turn.leaving.front().start,.81f),"third page starts where the first two left off");
+    for(unsigned ms=0;ms<Reveal::slideMs;++ms)peak=std::max(peak,Reveal::slide(ms));
+    check(Reveal::slide(0)==0&&peak>1.01f&&peak<1.03f&&Reveal::slide(Reveal::slideMs)==1,
+          "bounded page spring settles exactly");
+}
+
 void renderProbe(){
     constexpr int size=220;
     const luma::Shape shape{168,168,27,true};
@@ -70,6 +125,12 @@ void renderProbe(){
     auto covered=[&](int x,int y){return (out[y*size+x]&0x00ffffff)!=0;};
     gpu.localScene(f,shape,bg,out);
     check(!covered(18,110)&&!covered(201,110)&&covered(110,110),"resting silhouette");
+    auto revealFrame=f;
+    widgets::Reveal reveal;
+    reveal.appear(false);
+    reveal.tick(revealFrame,.009f,false,false);
+    gpu.localScene(revealFrame,shape,bg,out);
+    check(!covered(30,110)&&covered(42,110)&&covered(110,110),"revealing silhouette on GPU");
     f.dragX=.08f;
     gpu.localScene(f,shape,bg,out);
     check(covered(18,110)&&!covered(201,110),"trailing edge on GPU");
@@ -142,12 +203,13 @@ void renderProbe(){
 int main(){
     using namespace widgets;
     contactPath();
-    const RECT compact{0,0,168,168},wide{182,0,532,168};
-    const auto pair=planJoin(compact,wide);
+    revealPath();
+    const RECT compact{0,0,168,168},wideBody{182,0,532,168};
+    const auto pair=planJoin(compact,wideBody);
     check(pair.own.x==1&&pair.peer.x==-1&&pair.own.y==0&&pair.peer.y==0,"opposite sides");
     check(pair.own.amount==1&&pair.peer.amount==1,"grid gap pulls both");
     check(pair.own.reach*168>7&&pair.own.reach*168<23,"contact inside padding");
-    check(planJoin(wide,compact).own.x==-1,"reverse");
+    check(planJoin(wideBody,compact).own.x==-1,"reverse");
     const auto above=planJoin({-550,-360,-200,-192},{-368,-178,-200,-10});
     check(above.own.y==1&&above.peer.y==-1,"negative monitor origin");
     check(equalWithin(-375+168*above.own.centre,-284+168*above.peer.centre),"shared centre");

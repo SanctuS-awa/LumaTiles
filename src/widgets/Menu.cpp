@@ -4,6 +4,7 @@ namespace widgets {
 void Card::command(int cmd,int task,HWND owner){
     auto& a=*app;auto& s=a.state;
     if(a.modal)return;
+    if(cmd>=ShowShelf&&cmd<=ShowNote){a.togglePersonal(Kind(int(Kind::Shelf)+cmd-ShowShelf),owner);return;}
     if(cmd==UndoLayout){a.undoLayout();return;}
     if(cmd==WeatherSettings){PostMessageW(a.dock,WM_COMMAND,WeatherSettings,0);return;}
     if(cmd==EditDesktop){a.beginEditing();return;}
@@ -20,12 +21,13 @@ void Card::command(int cmd,int task,HWND owner){
         for(auto& group:s.stacks){group.separated.clear();group.removed=0;}
         for(auto& c:a.cards){
             auto& slot=s.slot(c.index);
-            slot={};
-            slot.visible=a.activeCard(c.index)==c.index;
-            c.wideFlag()=defaults.wideAt(c.id);
+            const bool personal=personalKind(c.view.kind);
+            const bool visible=personal?slot.visible:a.activeCard(c.index)==c.index;
+            slot=Slot{visible};
+            c.wideFlag()=personal?c.view.kind==Kind::Shelf:defaults.wideAt(c.id);
             c.timing={};
         }
-        a.raise(owner);a.resolveOverlaps(true);a.save();return;
+        a.raise(owner);a.save();return;
     }
     if(cmd==Refresh){PostMessageW(a.dock,WM_COMMAND,8,0);return;}
     if(cmd==ToggleAll){
@@ -33,10 +35,10 @@ void Card::command(int cmd,int task,HWND owner){
         return;
     }
     if(cmd==Focus){
-        if(id==3)return;
+        if(id==3&&!view.weather.valid)return;
         SetForegroundWindow(hwnd);SetFocus(hwnd);keyMode=true;
         view.focus=view.countdown?TimerToggle:id==0?ToggleClock:id==1?Today:
-            id==4?(view.music.track.canToggle?MusicPlay:MusicLyrics):Add;
+            id==3?WeatherDetail:id==4?(view.music.track.canToggle?MusicPlay:MusicLyrics):Add;
         dirty=true;return;
     }
     if(cmd==ToggleDisplay){
@@ -103,6 +105,8 @@ void App::addMenu(HMENU parent){
     add(m,ShowWeather,L"多城市天气(&3)",shown(3));
     if(cards.size()>5)add(m,ShowDevices,(std::wstring(displayTitle(5,L"系统状态与电池"))+L"(&4)").c_str(),shown(5));
     add(m,ShowMusic,L"网易云音乐(&5)",shown(4));
+    for(auto kind:{Kind::Shelf,Kind::Photos,Kind::Note})
+        add(m,ShowShelf+int(kind)-int(Kind::Shelf),labels[int(kind)],shown(state.indexOf(kind)));
     const bool any=s.anyVisible();
     split(m);
     if(any&&!s.desktopHidden)add(m,Show,L"临时置前");
@@ -123,6 +127,7 @@ bool App::handle(int action){
     if(!awake || modal)return false;
     if(action==EditDesktop){beginEditing();return true;}
     if(action==UndoLayout){undoLayout();return true;}
+    if(action>=ShowShelf&&action<=ShowNote){cards[0].command(action);return true;}
     if((action>=ShowCard && action<=ShowWeather)||action==ShowMusic||action==ShowDevices||(action>=Ink && action<=Ink+2)||(action>=Size && action<=Size+2)){
         cards[0].command(action);return true;
     }
@@ -159,19 +164,28 @@ void Card::menu(POINT p,int task){
             AppendMenuW(m,MF_STRING|(view.weather.loading?MF_GRAYED:0),UpdateWeather,L"刷新天气");
         add(m,WeatherInfo,L"天气数据 · Open-Meteo");
     }
-    split(m);
+    if(GetMenuItemCount(m)>0)split(m);
     if(id==3)add(m,WeatherSettings,L"天气设置…(&S)");
     else add(m,OpenSettings,L"LumaTiles 设置…(&S)");
     if(resizable(view.kind))add(m,ChangeWidth,wideFlag()?L"切换为 1 × 1":L"切换为 1 × 2");
     add(m,HideCard,L"隐藏此组件");
-    if(id<cardCount&&id!=3&&(id!=0||s.stacked(index)||view.countdown))add(m,Focus,L"键盘操作");
+    if(id<cardCount&&(id!=3||view.weather.valid)&&(id!=0||s.stacked(index)||view.countdown))add(m,Focus,L"键盘操作");
     a.addMaterialMenu(m);
     a.addMenu(m);
     add(m,Refresh,L"刷新壁纸");
     split(m);add(m,7,L"退出 LumaTiles");
     if(!keyMode)returnFocus=GetForegroundWindow();
     SetForegroundWindow(hwnd);
-    int selected=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY,p.x,p.y,hwnd,nullptr);
+    // Keep native keyboard navigation and outside-click dismissal. Choose
+    // the opening direction from the actual click and the available work area.
+    const auto area=info.rcWork;
+    const auto dpi=GetDpiForWindow(hwnd);
+    const bool above=area.bottom-p.y< MulDiv(379,dpi,96)&&p.y-area.top>area.bottom-p.y;
+    const bool left=area.right-p.x<MulDiv(240,dpi,96)&&p.x-area.left>area.right-p.x;
+    const UINT align=(above?TPM_BOTTOMALIGN:TPM_TOPALIGN)|(left?TPM_RIGHTALIGN:TPM_LEFTALIGN);
+    const UINT motion=a.reduced||a.contrast?TPM_NOANIMATION:
+        (above?TPM_VERNEGANIMATION:TPM_VERPOSANIMATION)|(left?TPM_HORNEGANIMATION:TPM_HORPOSANIMATION);
+    int selected=TrackPopupMenuEx(m,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_NONOTIFY|align|motion,p.x,p.y,hwnd,nullptr);
     PostMessageW(hwnd,WM_NULL,0,0);
     DestroyMenu(m);a.modal=false;
     over=false;view.hovered=None;dirty=true;

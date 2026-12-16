@@ -1,11 +1,13 @@
 #pragma once
 #include "Motion.h"
+#include "Startup.h"
 #include <windows.h>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
 
+namespace luma { class Renderer; }
 namespace dock {
 class App;
 class ControlGlass;
@@ -15,16 +17,18 @@ class SettingsWindow {
     enum Id {
         AddFile=3, AddShell=4, Bottom=5, Quit=7, Wallpaper=8, Reveal=9,
         DockSize=10, Material=20, Top=30, Left, Right, WallpaperMode=40,
-        Pins=1100, Up, Down, Unpin, Analog=1110, Digital, ThisMonth, Done, Minimize,
+        Pins=1100, Up, Down, Unpin, ThisMonth=1112, Done, Minimize,
         Navigation=1200, ClockPreview=1210, DockPreview, HideDock=1220,
         Theme=1230, Accent=1240, Back=1250, Forward, Search, Zoom, ClearSearch,
         WidgetTab=1300, FinishEditing=1305, WidthChoice=1310,
         DateGrid=1320, DatePrevious, DateNext, DateToday, DateTitle, DateSave,
         DateCancel, DateList, DateRemove, DateEdit,
-        Component=1400, Countdown=1405, LoginStart, DetailBack=1410, DetailVisible,
+        Component=1400, LoginStart=1406, DetailBack=1410, DetailVisible,
         DetailStack, Narrow, Wide, DetailAction, Undo=1416, DetailPrevious, DetailNext,
         TileMaterial=1420, FollowMaterial, TileInk=1422, DetailClock=1430,
-        DetailRefresh=1440, DetailClear, DetailLyrics, DetailDate, DetailWeatherInfo
+        DetailRefresh=1440, DetailClear, DetailLyrics, DetailDate, DetailWeatherInfo,
+        PersonalRow=1450, PersonalSwitch=1460, AccessoryPower=1470, TilePreview, Compare,
+        PersonalWidth=1480, MusicLyricsFirst=1490, MusicCoverFirst
     };
     enum Page { Look, Dock, Apps, Widgets, All };
     enum class Style { Button, Primary, Link, Segment, Switch, Danger, Nav, Caption, Preview, Swatch, Scheme, Slider, History, Tint, Calendar, Disclosure };
@@ -33,8 +37,17 @@ class SettingsWindow {
     Page lastPage=Widgets;
     bool editingDesktop=false;
     int detail=-1;
-    int detailIndex()const{return detail<0?0:widgetRows[detail].index;}
+    int detailIndex()const;
     int detailKind()const;
+    int activeIndex(int row)const;
+    int rowSwitch(int row)const;
+    int rowButton(int row)const{return row<5?Component+row:PersonalRow+row-5;}
+    int detailShift()const{return detail==4?37:detail==0||detail>=5?74:0;}
+    std::wstring rowSummary(int row)const;
+    static int widthRow(int id){
+        return id>=WidthChoice&&id<WidthChoice+6?1+(id-WidthChoice)/2:
+               id>=PersonalWidth&&id<PersonalWidth+6?5+(id-PersonalWidth)/2:-1;
+    }
     bool detailControl(int id)const;
     void updateDetails();
     void drawDetails(HDC dc);
@@ -44,13 +57,16 @@ class SettingsWindow {
     bool searchPage(Page section,PCWSTR query,WidgetPane* pane=nullptr,int* row=nullptr)const;
     static bool isWidgetTab(int id){return id>=WidgetTab&&id<FinishEditing;}
     bool libraryPane()const{return widgetPane==Catalog||widgetPane==Profiles;}
-    struct WidgetRow { int index,mid; PCWSTR title,icon; COLORREF hue; };
+    struct WidgetRow { int kind; PCWSTR title,icon; COLORREF hue; };
     static constexpr WidgetRow widgetRows[]={
-        {0,122,L"时钟",L"\uE823",RGB(69,75,89)},
-        {1,179,L"日历与提醒事项",L"\uE787",RGB(241,73,77)},
-        {3,236,L"天气",L"\uE706",RGB(26,151,237)},
-        {5,274,L"系统状态与电池",L"\uE7F4",RGB(25,166,113)},
-        {4,312,L"网易云音乐",L"\uE8D6",RGB(232,51,88)}
+        {0,L"时钟",L"\uE823",RGB(69,75,89)},
+        {1,L"日历与提醒事项",L"\uE787",RGB(241,73,77)},
+        {3,L"天气",L"\uE706",RGB(26,151,237)},
+        {5,L"系统状态与电池",L"\uE7F4",RGB(25,166,113)},
+        {4,L"网易云音乐",L"\uE8D6",RGB(232,51,88)},
+        {7,L"文件暂存架",L"\uE8B7",RGB(68,135,222)},
+        {8,L"照片",L"\uE91B",RGB(147,99,223)},
+        {9,L"快速便签",L"\uE70B",RGB(235,158,32)}
     };
     bool groupWide(int index)const;
     int weatherPage()const;
@@ -97,6 +113,17 @@ class SettingsWindow {
         bool simplified=false;
     };
     Layer rail,preview,knob;
+    struct PreviewState {
+        int kind=-1,material=0,ink=0;
+        bool comparing=false,musicCover=false;
+        std::shared_ptr<luma::Renderer> renderer;
+        HWND host{};
+        SIZE extent{};
+        ULONGLONG lastFrame=0;
+    } live;
+    void alignPreview();
+    void comparePreview(bool original);
+    bool drawLivePreview(HWND control,RECT bounds);
     std::vector<uint32_t> railBase,schemeArt;
     std::vector<Page> history;
     int historyPos=-1;
@@ -141,9 +168,10 @@ class SettingsWindow {
         std::unique_ptr<HICON__,decltype(&DestroyIcon)> image{nullptr,DestroyIcon};
         int pixels{};
     } logo,smallIcon;
-    HFONT body{},heading{},smallFont{},captionFont{},glyph{},titleFont{},brand{},digits{},symbol{};
+    HFONT body{},heading{},smallFont{},captionFont{},glyph{},titleFont{},brand{},symbol{};
     int dpi=96;
     bool drop=false,dropping=false,ready=false,dark=false,contrast=false,clockDown=false;
+    startup::Mode loginMode=startup::Mode::Off;
     unsigned settingsFrames=0;
     std::vector<Control> controls;
     std::vector<std::wstring> paths,names;
@@ -168,7 +196,7 @@ class SettingsWindow {
     void drawPin(const DRAWITEMSTRUCT& item);
     void drawEmpty(HDC dc);
     void drawRail(HDC dc,int left,int top);
-    void drawPreview(HDC dc,RECT bounds,int id);
+    void drawDockPreview(HDC dc,RECT bounds);
     void prepare(Layer& layer,RECT lens,int radius,float pressure,POINT contact);
     void updateSelection();
     void syncList();
@@ -181,6 +209,7 @@ public:
     explicit SettingsWindow(App& owner);
     ~SettingsWindow();
     bool show();
+    void refreshLogin();
     void focusLibrary();
     void editDesktop();
     void showComponent(int row);
@@ -188,6 +217,8 @@ public:
     void focusMaterial();
     void close();
     void sync();
+    void refreshPreview();
+    void cardPresented(int index);
     void resetGraphics();
     unsigned glassFrames() const {return settingsFrames;}
     bool translate(MSG& msg);

@@ -15,20 +15,28 @@ float weatherNoise(float2 q){
     return lerp(rows.x,rows.y,f.y);
 }
 
+float horizonGlow(float day){
+    return 4.*day*(1.-day);
+}
+
 float3 clearSky(float3 c,float2 p,float aspect,float day){
-    // A light source beyond the upper left lip. Vary the angular aperture
-    // rather than sliding parallel stripes across the face.
+    // City sunrise enters from the left; sunset leaves on the right.
+    // Even at the horizon the beam origin stays outside the glass.
     float t=rainTime*.23+rainSeed;
-    float2 ray=p+float2(66.*aspect+14.*sin(t*.51),148.+9.*cos(t*.37));
+    float horizon=horizonGlow(day);
+    float2 ray=p-float2(71.*aspect*solarArc,-154.+47.*solarArc*solarArc);
     float angle=ray.x/ray.y+.045*sin(t);
     float beams=weatherNoise(float2(angle*5.,t*.41))*.71+
                 weatherNoise(float2(angle*18.-t*.18,t*.32+17.))*.29;
-    float light=smoothstep(.20,.82,beams)*saturate(1.02-.0018*ray.y-.0008*ray.x);
-    float2 origin=ray-float2(15.,60.);
+    float light=smoothstep(.20,.82,beams)*saturate(1.02-.0018*ray.y-.0008*abs(ray.x));
+    float2 origin=ray-float2(0.,60.);
     float glare=exp2(-dot(origin,origin)*.00023);
     float3 tint=lerp(float3(.42,.62,1.),float3(1.,.72,.31),day);
+    tint=lerp(tint,float3(1.,.47,.18),horizon);
     float3 sky=c*lerp(float3(.64,.74,.90),float3(1.,.99,.93),day);
-    sky+=tint*(.16*glare+.14*light)*lerp(.48,1.,day);
+    sky+=tint*((.16+.22*horizon)*glare+.14*light)*lerp(.48,1.,day);
+    sky+=horizon*lerp(float3(.038,.020,.082),float3(.18,.046,.012),
+                      saturate(.64-.0035*ray.y+.34*glare));
     // Each layer drifts at its own speed. Daylight resolves soft caustic
     // circles; at night the same air reveals cool pinpoints and star halos.
     [unroll] for(int i=0;i<2;++i){
@@ -42,10 +50,8 @@ float3 clearSky(float3 c,float2 p,float aspect,float day){
         float lens=1.-smoothstep(.68*radius,radius+1.,r);
         float halo=exp2(-dot(d,d)*.076);
         float glimmer=.14*lens+.18*halo;
-        if(day<.5){
-            float2 streak=exp2(-abs(d)*.57);
-            glimmer+=.85*lens+.39*dot(streak,exp2(-abs(d.yx)*2.8));
-        }
+        float2 streak=exp2(-abs(d)*.57);
+        glimmer+=(1.-day)*(1.-day)*(.85*lens+.39*dot(streak,exp2(-abs(d.yx)*2.8)));
         sky+=tint*glimmer*twinkle*smoothstep(.21,.81,frac(7.6*h.x+2.7*h.z));
     }
     return sky;
@@ -79,13 +85,15 @@ float3 cloudSky(float3 c,float2 p,float day,float storm){
     float vapor=.74*folds+.26*wisps;
     float3 cloud=c*lerp(float3(.67,.76,.87),float3(.49,.55,.69),storm);
     float3 silver=lerp(float3(.19,.30,.51),float3(.67,.78,.88),day);
+    float backlight=horizonGlow(day)*saturate(.55+solarArc*p.x*.005)*(1.-.6*storm);
+    silver=lerp(silver,float3(1.,.54,.24),backlight);
     [unroll] for(int i=0;i<2;++i){
         float2 lane=p-float2(t*(i==0?.68:1.25)+37.*i,i==0?-29.:35.);
         float bank=cloudBank(lane,float(i))+12.*(vapor-.5);
         float under=1.-smoothstep(-3.,47.,lane.y);
         float veil=(1.-smoothstep(-9.,9.,bank))*under;
         float rim=exp2(-bank*bank*.011)*under;
-        float lighting=(.17*veil+.078*rim)*(.54+.94*vapor);
+        float lighting=(.17*veil+(.078+.16*backlight)*rim)*(.54+.94*vapor);
         cloud=cloud*(1.-.26*veil)+silver*lighting*(1.-.56*storm);
     }
     return cloud+silver*.071*vapor;
@@ -121,18 +129,44 @@ float3 snowSky(float3 c,float2 p,float edge,float amount,float day){
         snow+=gate*flake*(.29+.25*l);
         shade+=gate*(1.-smoothstep(size*.61,size*2.2+.5,r));
     }
-    // Powder settles against the actual curved lower lip. Keep a hairline
-    // of exposed glass, even at maximum accumulation.
-    float drifts=weatherNoise(float2(p.x*.031,7.1))+.36*weatherNoise(float2(p.x*.14,4.6));
-    float grains=beadNoise(floor(p*1.25)).z;
-    float height=2.5+amount*(1.6+6.8*drifts)+1.2*grains;
-    float powder=smoothstep(49.,78.,p.y)*smoothstep(.8,3.2,edge)*
-                 (1.-smoothstep(height-1.,height+.55,edge));
-    float crust=exp2(-.72*(height-edge)*(height-edge));
     float3 white=lerp(float3(.55,.72,1.),float3(.85,.94,1.),day);
     float3 sky=c*float3(.88,.94,.99)+white*.018;
     sky=lerp(sky*(1.-.18*saturate(shade)),white,saturate(snow));
-    return lerp(sky,white*(.75+.14*grains+.17*crust),.95*powder);
+    // Near freezing, water beads gather at the upper lip. Each lane
+    // releases independently. Impact at the foot opens a wet channel in
+    // the powder, then fresh flakes cover it as the water drains.
+    float thaw=saturate(rainAmount),runoff=0.;
+    [branch] if(thaw>0.){
+        float lane=floor(p.x/31.);
+        float3 h=beadNoise(float2(lane,89.));
+        float phase=frac(t*(.085+.051*h.y)+h.x);
+        float falling=saturate((phase-.35)/.32);
+        float y=-78.+156.*falling*falling;
+        float x=p.x-(lane+.33+.34*h.z)*31.+1.45*sin(.083*p.y+h.x*6.);
+        float path=exp2(-x*x*.065);
+        float pool=smoothstep(.62,.71,phase)*(1.-smoothstep(.75,1.,phase));
+        runoff=thaw*pool*path;
+        float radius=(1.5+1.3*h.y)*smoothstep(0.,.35,phase)*(1.-smoothstep(.65,.71,phase));
+        float2 d=float2(x,(p.y-y)/(1.+.65*falling));
+        float bead=(1.-smoothstep(radius-.4,radius+.4,length(d)))*saturate(radius*2.);
+        float film=path*smoothstep(0.,5.,y-p.y)*(1.-smoothstep(5.,44.,y-p.y))*falling;
+        float2 gleam=d+float2(.41,.53)*radius;
+        sky+=thaw*(white*(.095*film+.76*bead*exp2(-dot(gleam,gleam)))-sky*(.18*bead));
+    }
+    [branch] if(p.y>49. && edge<24.){
+        // Sample the actual curved lip, not the rectangular card bounds.
+        float drifts=weatherNoise(float2(p.x*.031,7.1))+.36*weatherNoise(float2(p.x*.14,4.6));
+        float grains=beadNoise(floor(p*1.25)).z;
+        float deposit=1.6+6.8*drifts+.62*sin(t*.71+p.x*.072);
+        float height=2.5+(amount*deposit+1.2*grains)*(1.-.52*thaw)-3.5*runoff;
+        float lip=smoothstep(49.,78.,p.y)*smoothstep(.8,3.2,edge);
+        float powder=lip*(1.-smoothstep(height-1.,height+.55,edge));
+        float crust=exp2(-.72*(height-edge)*(height-edge));
+        float melt=thaw*lip*exp2(-.34*(height+1.5-edge)*(height+1.5-edge));
+        sky=lerp(sky,white*(.75+.14*grains+.17*crust),(.95-.25*thaw)*powder);
+        sky+=white*(.12+.16*grains+.32*runoff)*melt;
+    }
+    return sky;
 }
 
 // Interpolate a broken bolt along its length. A fork starts on the parent
@@ -159,8 +193,9 @@ float3 stormLight(float3 c,float2 p,float aspect){
     // No abrupt white frame, rapid flashes or secondary strobe.
     float epoch=floor(rainTime/12.);
     float phase=rainTime-epoch*12.;
-    float pulse=smoothstep(1.85,3.4,phase)*(1.-smoothstep(3.4,5.55,phase));
-    [branch] if(pulse>0.){
+    float pulse=smoothstep(2.91,3.4,phase)*(1.-smoothstep(3.4,4.22,phase));
+    float afterglow=smoothstep(2.45,3.4,phase)*(1.-smoothstep(3.4,5.55,phase));
+    [branch] if(afterglow>0.){
         float seed=rainSeed+epoch*13.;
         float3 h=beadNoise(float2(epoch,12.31));
         float x=p.x-(h.x-.5)*74.*aspect;
@@ -178,8 +213,12 @@ float3 stormLight(float3 c,float2 p,float aspect){
                        .67*(boltBend(dy,forkSeed)-boltBend(0.,forkSeed));
             lum+=.66*boltGlow(fork,dy,62.-7.*i,.73);
         }
-        float bloom=exp2(-.00038*(main*main+.18*y*y));
-        c+=pulse*float3(.42,.55,.88)*(.86*lum+.14*bloom);
+        // A single descending leader illuminates the nearby vapor.
+        // Let only the soft cloud reflection linger after it fades.
+        float leader=1.-smoothstep(0.,28.,y-170.*smoothstep(2.92,3.35,phase));
+        float vapor=weatherNoise(p/float2(23.,13.)+epoch);
+        float bloom=exp2(-.00042*(main*main+.22*y*y))*(.58+.75*vapor);
+        c+=float3(.42,.55,.88)*(.86*lum*leader*pulse+.16*bloom*afterglow);
     }
     return c;
 }
@@ -226,6 +265,8 @@ float3 atmosphereGlass(float3 linearColor,float2 pixel){
             bool storm=weatherKind==5.;
             [branch] if(storm || weatherKind==2.)
                 light=cloudSky(light,p,weatherDay,storm?1.:0.);
+            else if(!legacy)
+                light*=lerp(float3(.68,.76,.93),float3(1.,1.,1.),weatherDay);
             [branch] if(storm)light=stormLight(light,p,aspect);
             [branch] if(weatherKind!=2.)light=applyDrops(light,pixel,max(amount,rainAmount));
         }

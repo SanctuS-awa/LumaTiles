@@ -149,6 +149,48 @@ struct Elastic {
         return moving;
     }
 };
+
+// Keep the HWND, stored layout and mesh at their final size. Both the optics
+// and the vector text use this same uniform transform, including hit testing.
+struct Reveal {
+    luma::Spring size;
+    float anchorX=0,anchorY=0,zoom=1,shiftX=0,shiftY=0;
+    void reset(){*this={};}
+    void appear(bool replacement){
+        reset();
+        size.x=replacement?-.065f:-.125f;
+        anchorY=replacement?0.f:.55f;
+    }
+    void resize(bool expanding,bool fromRight){
+        reset();
+        size.x=expanding?-.105f:.067f;
+        anchorX=fromRight?1.f:-1.f;
+    }
+    // Absolute time keeps the two pages in phase even if a present stalls.
+    // The incoming page can coast just past its resting position, then return.
+    static constexpr unsigned slideMs=350;
+    static float slide(ULONGLONG ms){
+        if(ms>=slideMs)return 1;
+        luma::Spring page;
+        Elastic::advance(page,1.f,float(ms)*.001f,23.f,.775f);
+        return page.x;
+    }
+    bool tick(luma::Frame& f,float dt,bool instant,bool removing,float page=1){
+        if(instant){reset();return false;}
+        if(removing)anchorX=anchorY=-1.f;
+        // Contract towards the minus while held. Releasing outside the badge
+        // springs back. A confirmed hide never waits for an animation timer.
+        const bool active=Elastic::advance(size,removing?-.09f:0.f,dt,
+                                          removing?44.f:27.f,removing?.84f:.60f);
+        const float delta=size.x-.048f*page*(1-page);
+        zoom=1+delta;
+        shiftX=-.5f*f.w*anchorX*size.x;
+        shiftY=-.5f*f.h*anchorY*size.x;
+        f.cx+=shiftX;f.cy+=shiftY;
+        f.w*=zoom;f.h*=zoom;f.radius*=zoom;
+        return active;
+    }
+};
 void updateElastic(Card& card,POINT screen);
 void releaseElastic(Card& card,bool cancel);
 } // namespace widgets

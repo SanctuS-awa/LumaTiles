@@ -4,6 +4,12 @@
 #include <string_view>
 
 namespace dock::startup {
+enum class Mode { Off, Run, Logon };
+Mode mode();
+bool setEnabled(bool on);
+bool hasLegacyEntry();
+void migrateLogin();
+
 namespace detail {
 inline constexpr wchar_t runKey[]=LR"(Software\Microsoft\Windows\CurrentVersion\Run)";
 inline constexpr wchar_t valueName[]=L"LumaTiles";
@@ -81,13 +87,53 @@ inline bool change(auto& entry,std::wstring_view path,bool on){
     command+=tail;
     return entry.write(command)&&enabled(entry,path);
 }
-} // namespace detail
+struct Login {
+    std::wstring path;
+    bool active=false;
+};
 
-inline bool enabled(){
-    return detail::enabled(detail::RunEntry{},detail::executable());
+// Only migrate a Run entry which actually started this copy. A disabled or
+// unrelated scheduled task must never be re-enabled by a background launch.
+inline bool configure(auto& entry,auto& task,std::wstring_view path,bool on,bool migrate=false){
+    if(!validExecutable(path))return false;
+    std::wstring command;
+    const bool readable=entry.read(command);
+    const bool legacy=readable&&samePath(executableOf(command),path);
+    if(migrate&&!legacy)return false;
+    Login before;
+    const bool available=task.read(before);
+    const bool ours=available&&samePath(before.path,path);
+    if(!on){
+        // Never remove a different installation's entry on uninstall.
+        if(legacy&&!change(entry,path,false))return false;
+        if(ours&&!task.remove(path))return false;
+        return (readable||ours)&&(available||legacy);
+    }
+    if(!readable||(!command.empty()&&executableOf(command).empty()))return false;
+    if(migrate&&(!available||(!before.path.empty()&&(!ours||!before.active))))return false;
+    if(!available)return !migrate&&change(entry,path,true);
+    const bool create=before.path.empty();
+    const bool replace=!ours||!before.active;
+    if(replace&&!task.put(path,create))
+        return !migrate&&create&&change(entry,path,true);
+
+    Login after;
+    const bool verified=task.read(after)&&after.active&&samePath(after.path,path);
+    if(verified){
+        if(command.empty())return true;
+        // Recheck the old command immediately before handing over to the task.
+        std::wstring current;
+        if(entry.read(current)&&current==command&&entry.erase()){
+            // A successful deletion followed by an unavailable key must
+            // leave the verified login task in place.
+            if(!entry.read(current)||current!=command)return true;
+        }
+    }
+    if(replace){
+        if(create)task.remove(path);
+        else task.put(before.path,false,before.active);
+    }
+    return false;
 }
-inline bool setEnabled(bool on){
-    detail::RunEntry entry;
-    return detail::change(entry,detail::executable(),on);
-}
+} // namespace detail
 } // namespace dock::startup

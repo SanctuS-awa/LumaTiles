@@ -42,6 +42,8 @@ void WeatherController::start(App& app){
     if(app.preview){
         // Only --test --preview in a private data directory uses a fixture.
         v.city=L"杭州";v.valid=true;v.temp=19;v.high=23;v.low=13;v.code=2;
+        v.feelsLike=18;v.humidity=68;v.windKph=12;
+        v.sunrise=6*60;v.sunset=18*60;v.localMinute=15*60;
         if(index>=cardCount)v.code=63;
         v.hours={{{16,19,2,true},{17,18,1,true},{18,17,0,false},
                   {19,16,1,false},{20,16,3,false},{21,15,61,false}}};
@@ -49,7 +51,7 @@ void WeatherController::start(App& app){
         // as live cards. These names have no special meaning in normal use.
         if(app.test&&index>=cardCount){
             const auto& key=location(app,index).name;
-            if(key.size()==11&&key.starts_with(L"LumaProof:")&&key.back()>=L'1'&&key.back()<=L'7'){
+            if(key.size()==11&&key.starts_with(L"LumaProof:")&&key.back()>=L'1'&&key.back()<=L'9'){
                 struct Proof {int code,temp,high,low,hour;std::array<int,6> codes;};
                 static constexpr Proof scenes[]={
                     {0,23,25,15,11,{0,0,0,1,1,2}},
@@ -58,12 +60,19 @@ void WeatherController::start(App& app){
                     {75,-2,1,-5,11,{75,73,73,71,71,3}},
                     {95,22,26,19,12,{95,95,65,63,61,3}},
                     {45,9,15,6,7,{45,45,45,3,2,1}},
-                    {0,18,24,15,18,{0,0,1,1,0,0}}
+                    {0,18,24,15,21,{0,0,1,1,0,0}},
+                    {0,21,26,16,17,{0,0,1,1,0,0}},
+                    {73,2,4,-2,13,{73,71,71,3,3,2}}
                 };
                 const auto& scene=scenes[key.back()-L'1'];
                 v.day=scene.hour<18;v.code=scene.code;v.temp=scene.temp;
+                v.feelsLike=scene.temp-1;
+                v.localMinute=scene.hour*60+(key.back()==L'8'?49:0);
                 v.high=scene.high;v.low=scene.low;
-                for(int i=0;i<6;i++)v.hours[i]={scene.hour+i,scene.temp+(v.day?i/3:-i/2),scene.codes[i],v.day};
+                for(int i=0;i<6;i++){
+                    const int hour=(scene.hour+i+1)%24;
+                    v.hours[i]={hour,scene.temp+(v.day?i/3:-i/2),scene.codes[i],hour>=6&&hour<18};
+                }
             }
         }
     }else if(deferRefresh)v.city=location(app,index).name;

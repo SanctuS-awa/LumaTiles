@@ -270,7 +270,8 @@ struct Process {
         };
         button(1203); // Widgets
         button(1300); // General
-        button(command);
+        button(1402); // Weather detail
+        button(command==chooseCityCommand?1415:1441);
         return settings;
     }
     void passiveWeather(bool wide) const {
@@ -394,11 +395,28 @@ struct Process {
         });
         require(HIWORD(SendMessageW(edit,EM_GETSEL,0,0))==wcslen(text),"caret follows typed characters");
         if(capture){
-            Sleep(320);
+            until("expanded task field",[&]{return INT_PTR(GetPropW(tasks,L"DetailPhase"))==1000;});
             window_probe::capture(*this,tasks,dir/(compact?L"entry-1x1.png":L"entry.png"));
             click(tasks,addX,25);
         }else post(edit,WM_KEYDOWN,cancel?VK_ESCAPE:VK_RETURN);
         until("inline task editor closes", [&]{ return !owns(edit); });
+        if(cancel&&!editing&&!capture){
+            click(tasks,addX,25);
+            until("task draft restored",[&]{
+                edit=GetDlgItem(tasks,100);
+                return owns(edit)&&IsWindowVisible(edit)&&
+                       size_t(GetPropW(tasks,L"TaskEntryLength"))==wcslen(text)+1;
+            });
+            DWORD_PTR result{};
+            wchar_t content[121]{};
+            require(SendMessageTimeoutW(edit,WM_GETTEXT,121,reinterpret_cast<LPARAM>(content),
+                                       SMTO_ABORTIFHUNG|SMTO_BLOCK,2000,&result)&&
+                    !wcscmp(content,text),"Escape must preserve unsubmitted reminder");
+            require(LOWORD(SendMessageW(edit,EM_GETSEL,0,0))==wcslen(text),"caret after restored draft");
+            post(edit,WM_KEYDOWN,VK_ESCAPE);
+            until("task draft collapsed", [&]{return !owns(edit);});
+            note("PASS Escape collapses a new reminder, next plus restores its draft");
+        }
         Sleep(100);
     }
     RECT drag(HWND w, bool cancel) const {
@@ -482,7 +500,17 @@ void sizes(const fs::path& exe,const fs::path& dir,bool wide){
     note(wide?"PASS three wide cards plus fixed clock/music":"PASS three square cards plus fixed clock/music");
     window_probe::capture(child,tasks,dir/(wide?L"tasks-1x2.png":L"tasks-1x1.png"));
     child.passiveWeather(wide);
+    child.until("weather summary settled",[&]{return !GetPropW(weather,L"DetailPhase");});
     window_probe::capture(child,weather,dir/(wide?L"weather-1x2.png":L"weather-1x1.png"));
+    child.click(weather,82,83);
+    child.until("weather detail opened",[&]{
+        return INT_PTR(GetPropW(weather,L"DetailPhase"))==1000&&GetPropW(weather,L"WeatherReady");
+    });
+    require(!child.find(L"设置天气城市",L"#32770"),"details must stay in the card");
+    window_probe::capture(child,weather,dir/(wide?L"weather-detail-1x2.png":L"weather-detail-1x1.png"));
+    child.click(weather,82,83);
+    child.until("weather detail closed",[&]{return !GetPropW(weather,L"DetailPhase");});
+    note("PASS in-place weather detail opens and returns to the forecast");
     window_probe::capture(child,calendar,dir/(wide?L"calendar-1x2.png":L"calendar-1x1.png"));
     // Derive today's actual grid cell from the local month, including six-week months.
     const int leading=int(weekday{sys_days{shown/1}}.iso_encoding())-1;

@@ -18,6 +18,7 @@ void endTransition(App& app,const Stack& stack){
         if(c.held)c.closeGesture(false);
         c.previousPage.reset();
         c.retiring=nullptr;
+        c.reveal.reset();
         c.wheel=0;
         c.view.timerDraft=-1;
         c.keepLoadUntil=0;
@@ -86,6 +87,7 @@ void App::toggleGroup(int index,HWND owner,const Profile* history){
         else warn(L"没有足够的桌面空间，请先缩小组件。");
         notifyPreferences();return;
     }
+    if(show)card.appear();
     rememberLayout(history?*history:prior);
     if(show&&!state.desktopHidden&&raised&&card.monitor!=fullscreen)
         SetWindowPos(card.hwnd,owner,0,0,0,0,stackFlags|SWP_SHOWWINDOW);
@@ -103,6 +105,7 @@ void App::hideCard(int index){
     if(group.pageCount())selectPage(*this,group,group.nextPage(1));
     else state.slot(index).visible=false;
     refreshAll(false);
+    if(group.pageCount())cards[group.members[group.active]].appear(true);
     save();
 }
 
@@ -193,19 +196,22 @@ void App::turnStack(int group,int page,int direction,bool manual){
     const auto now=GetTickCount64();
     if(manual)timing(*this,stack).manual(now);
     if(from.retiring){ShowWindow(from.retiring,SW_HIDE);from.retiring=nullptr;}
-    from.previousPage.reset();
     from.view.hovered=from.view.pressed=from.view.focus=None;
     if(!reduced&&!contrast&&visible){
-        to.previousPage=std::make_unique<View>(from.view);
+        to.previousPage=std::move(from.previousPage);
+        if(!to.previousPage)to.previousPage=std::make_unique<PageTurn>();
+        to.previousPage->target(from.index,from.view,to.index,direction);
         to.slideStarted=0;
         to.slideDirection=direction;
-    }else to.previousPage.reset();
+    }else{to.previousPage.reset();from.previousPage.reset();}
     // Flipping a page is not a placement gesture. Automatic groups keep
     // their shared default cell through page changes and display switches.
     selectPage(*this,stack,page);
     to.locate(from.monitor);
+    if(from.layout.temporary)to.layout=from.layout;
     to.moveTo(from.pos);
     to.pose=from.pose;to.depth=from.depth;
+    to.reveal.reset();from.reveal.reset();
     // Retain the real one-minute chart during a short peek at the battery.
     // A long stay, occlusion or leaving the desktop still suspends counters.
     if(visible&&from.view.kind==Kind::System)to.keepLoadUntil=now+10000;
@@ -251,11 +257,21 @@ void App::smartStacks(){
         auto& rule=timing(*this,group);
         Kind wanted;
         if(c.view.kind==Kind::System||c.view.kind==Kind::Battery){
-            if(!checked){checked=true;hasPower=GetSystemPowerStatus(&power)!=FALSE;}
+            if(!checked){
+                checked=true;
+                hasPower=GetSystemPowerStatus(&power)!=FALSE;
+                // The isolated probe can exercise the actual stack transitions
+                // on desktops without a battery. Never alter machine power.
+                if(test)if(auto value=INT_PTR(GetPropW(root(),L"TestDevicePower"))){
+                    power.ACLineStatus=BYTE(value>>16);
+                    power.BatteryFlag=BYTE(value>>8);
+                    power.BatteryLifePercent=BYTE(value);
+                    hasPower=true;
+                }
+            }
             wake(now+30000);
-            if(!hasPower||power.BatteryFlag==255)continue;
-            wanted=rule.device(now,power.ACLineStatus,power.BatteryLifePercent,(power.BatteryFlag&128)==0);
-            if(rule.plugUntil>now)wake(rule.plugUntil);
+            if(!hasPower)continue;
+            wanted=devicePage(power,c.view.kind);
         }else if(c.view.kind==Kind::Calendar||c.view.kind==Kind::Tasks){
             wanted=agendaPage(state,today);
             // The next local midnight also matters when the clock is hidden.

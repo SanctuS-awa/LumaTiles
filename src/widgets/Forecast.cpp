@@ -22,7 +22,7 @@ struct Http {
     ~Http(){WinHttpCloseHandle(value);}
 };
 std::wstring get(const wchar_t* host,const std::wstring& path){
-    Http session(WinHttpOpen(L"LumaTiles/0.1.4",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    Http session(WinHttpOpen(L"LumaTiles/0.2.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
     require(WinHttpSetTimeouts(session.value,4500,5500,5500,8000));
     Http conn(WinHttpConnect(session.value,host,INTERNET_DEFAULT_HTTPS_PORT,0));
@@ -57,12 +57,22 @@ int integer(double value,int lo,int hi){
 int temp(double d){return integer(d,-120,75);}
 int code(double d){return integer(d,0,99);}
 bool daylight(double d){return integer(d,0,1)==1;}
-int hour(std::wstring_view t){
+int minuteOfDay(std::wstring_view t){
     require(t.size()==16 && t[10]==L'T' && t[13]==L':' &&
-            t[11]>=L'0' && t[11]<=L'2' && t[12]>=L'0' && t[12]<=L'9');
+            t[11]>=L'0' && t[11]<=L'2' && t[12]>=L'0' && t[12]<=L'9' &&
+            t[14]>=L'0' && t[14]<=L'5' && t[15]>=L'0' && t[15]<=L'9');
     int h=(t[11]-L'0')*10+t[12]-L'0';
     require(h<24);
-    return h;
+    return h*60+(t[14]-L'0')*10+t[15]-L'0';
+}
+int sunTime(const JsonObject& daily,const wchar_t* name,unsigned index,std::wstring_view stamp){
+    // A missing crossing (e.g. polar night) is not a failed forecast.
+    if(!daily.HasKey(name))return -1;
+    try{
+        const auto value=daily.GetNamedArray(name).GetStringAt(index);
+        if(std::wstring_view(value).substr(0,10)==stamp.substr(0,10))return minuteOfDay(value);
+    }catch(const winrt::hresult_error&){}catch(const std::runtime_error&){}
+    return -1;
 }
 }
 
@@ -94,14 +104,41 @@ WeatherView parseWeather(std::wstring_view json){
     auto now=root.GetNamedObject(L"current"), daily=root.GetNamedObject(L"daily"), hourly=root.GetNamedObject(L"hourly");
     WeatherView v;
     std::wstring stamp(now.GetNamedString(L"time"));
-    hour(stamp);
+    v.localMinute=minuteOfDay(stamp);
     v.temp=temp(now.GetNamedNumber(L"temperature_2m"));
+    // Optional observations may be null or absent at individual stations.
+    // Do not discard a valid forecast or invent a zero reading in that case.
+    auto metric=[&](PCWSTR key,int low,int high)->std::optional<int>{
+        if(!now.HasKey(key))return {};
+        const auto value=now.GetNamedValue(key);
+        if(value.ValueType()!=JsonValueType::Number)return {};
+        const auto number=value.GetNumber();
+        if(!std::isfinite(number)||number<low||number>high)return {};
+        return int(std::round(number));
+    };
+    v.feelsLike=metric(L"apparent_temperature",-150,120);
+    v.humidity=metric(L"relative_humidity_2m",0,100);
+    v.windKph=metric(L"wind_speed_10m",0,600);
     v.day=daylight(now.GetNamedNumber(L"is_day"));
     v.code=code(now.GetNamedNumber(L"weather_code"));
     auto dates=daily.GetNamedArray(L"time");
     unsigned date=0;
     while(date<dates.Size() && dates.GetStringAt(date)!=stamp.substr(0,10))++date;
     require(date<dates.Size());
+    v.sunrise=sunTime(daily,L"sunrise",date,stamp);
+    v.sunset=sunTime(daily,L"sunset",date,stamp);
+    // current.time can be rounded to a 15 minute weather observation. Anchor
+    // the light to wall time if the offset agrees with that observation.
+    const double offset=root.GetNamedNumber(L"utc_offset_seconds",86400.);
+    v.sampledAt=GetTickCount64();
+    if(std::abs(offset)<=14*3600){
+        SYSTEMTIME utc{};GetSystemTime(&utc);
+        int minute=(utc.wHour*60+utc.wMinute+int(offset/60)+1440)%1440;
+        if(minute>=v.localMinute && minute-v.localMinute<30){
+            v.localMinute=minute;
+            v.sampledAt-=std::min(v.sampledAt,ULONGLONG(utc.wSecond)*1000+utc.wMilliseconds);
+        }
+    }
     v.high=temp(daily.GetNamedArray(L"temperature_2m_max").GetNumberAt(date));
     v.low=temp(daily.GetNamedArray(L"temperature_2m_min").GetNumberAt(date));
     require(v.low<=v.high);
@@ -113,7 +150,7 @@ WeatherView parseWeather(std::wstring_view json){
     while(start<times.Size() && std::wstring_view(times.GetStringAt(start))<=stamp)++start;
     require(start+v.hours.size()<=std::min({times.Size(),temps.Size(),codes.Size(),days.Size()}));
     for(auto& h:v.hours){
-        h={hour(times.GetStringAt(start)),temp(temps.GetNumberAt(start)),
+        h={minuteOfDay(times.GetStringAt(start))/60,temp(temps.GetNumberAt(start)),
            code(codes.GetNumberAt(start)),daylight(days.GetNumberAt(start))};
         ++start;
     }
@@ -131,7 +168,8 @@ std::vector<City> search(const std::wstring& name){
 WeatherView fetch(double lat,double lon){
     require(std::abs(lat)<=90 && std::abs(lon)<=180);
     auto path=std::format(L"/v1/forecast?latitude={:.4f}&longitude={:.4f}",lat,lon);
-    path+=L"&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min"
+    path+=L"&current=temperature_2m,weather_code,is_day,apparent_temperature,relative_humidity_2m,wind_speed_10m"
+          L"&wind_speed_unit=kmh&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset"
           L"&hourly=temperature_2m,weather_code,is_day&timezone=auto&forecast_days=2";
     return parseWeather(get(L"api.open-meteo.com",path));
 }

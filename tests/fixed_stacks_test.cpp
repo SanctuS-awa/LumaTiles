@@ -207,6 +207,19 @@ int main(){
     optional.stacks[0].removed=4;
     optional.slot(0).visible=true;
     CHECK(optional.stacked(0)&&optional.stacks[0].nextPage(-1)==1&&stable(optional));
+    for(int n=0;n<=3;++n){
+        State expanded;
+        expanded.apply(beforeTimer);
+        for(int i=0;i<=3;++i){
+            if(i==n)CHECK(addCountdownPage(expanded)==23+n);
+            if(i<3)expanded.extras.push_back({Kind(7+i),Slot{i!=1,true,L"主屏",.25,.4},i==0});
+        }
+        expanded.profiles={expanded.capture(L"全套"),beforeTimer};
+        CHECK(expanded.countdownAt(23+n)&&expanded.indexOf(Kind::Note)>=25);
+        CHECK(saveState(dir,expanded)&&loadState(dir,restored));
+        useFixedStacks(restored);
+        CHECK(restored.profiles==expanded.profiles&&restored.capture(L"")==expanded.capture(L""));
+    }
     State noGroup;
     CHECK(addCountdownPage(noGroup)==-1&&noGroup.extras.empty());
     fs::remove(dir/L"widgets.dat");

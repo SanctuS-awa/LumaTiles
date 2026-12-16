@@ -36,7 +36,8 @@ constexpr int quit = 7, done = 1113, zoom = 1253;
 constexpr int taskTint = 216;
 constexpr int general=1300,catalog=1301,profiles=1302,sizes=1303,dates=1304;
 constexpr int finishEditing=1305,widthChoice=1310;
-constexpr int detailRow=1400,clockTimer=1405,loginStart=1406,detailBack=1410,detailShown=1411,detailStack=1412;
+constexpr int detailRow=1400,loginStart=1406,detailBack=1410,detailShown=1411,detailStack=1412;
+constexpr int personalRow=1450,personalSwitch=1460,accessory=1470,previewCard=1471,compareBefore=1472,personalWidth=1480;
 constexpr int compact=1413,expanded=1414,undoLayout=1416,tileGlass=1420,followGlass=1421,tileInk=1422;
 constexpr int weatherSettings=244,detailAction=1415,detailClock=1430,weatherInfo=1444,previousClock=5144;
 constexpr int libraryId=5000,groupId=5100,changePage=5140,layoutName=5050,layoutSave=5051;
@@ -311,13 +312,12 @@ struct Child {
                                 1230, lightTheme, 1232, 1240, purple, 1242, 1243, 1244, 1245, 1246, 1247});
         verify(dockPage, {5, dockScale, 30, 31, 32, dockPreview, hideDock});
         verify(pinsPage, {3, 4, listId, up, down, unpin});
-        verify(widgetsPage, {general, catalog, profiles, sizes, dates, 240, 95, 200, 201, 239, 203, 204, 205, 206, 208, 209, loginStart,
-                             213, 214, 215, 216, 217, 218, 219, 220, 221, 300, 301, 302, widgetScale, 1110, 1111, clockTimer,
-                             detailRow, detailRow+1, detailRow+2, detailRow+3, detailRow+4});
-        // The isolated fixture never selects a city or starts forecast requests.
-        for (int id : {210, 211}) {
+        verify(widgetsPage, {general, catalog, profiles, sizes, dates, 240, 200, 201, 239, 203, 204, 205, 206, 208, loginStart,
+                             213, 300, 301, 302, widgetScale, detailRow, detailRow+1, detailRow+2, detailRow+3, detailRow+4,
+                             personalRow,personalRow+1,personalRow+2,personalSwitch,personalSwitch+1,personalSwitch+2});
+        for (int id : {detailAction, detailClock, taskTint, accessory, previewCard, compareBefore, 1440, 1441}) {
             HWND w = GetDlgItem(panel, id);
-            check(owns(w) && !IsWindowVisible(w), "clear and refresh must be hidden without a city");
+            check(owns(w) && !IsWindowVisible(w), "detail controls leaked into summary");
         }
     }
     void searchAndHistory() const {
@@ -496,7 +496,7 @@ void exerciseStackVisibility(const Child& app){
     app.click(200);
     verify(false,true,true);
     setStack(true,true,true);
-    app.click(1110);
+    app.click(detailRow);app.click(detailClock);app.click(detailBack);
     verify(true,true,false);
     note("PASS independent visibility and pairing controls in General and Smart Stacks");
 }
@@ -509,10 +509,22 @@ void exerciseDetails(const Child& app,bool shots){
             return widgets::loadState(app.folder,state)&&state.stacks.size()==stackCount&&predicate(state);
         });
     };
-    for(int i:{0,1,3,4}){
-        app.click(detailRow+i);
+    for(int i:{0,1,3,4,5,6,7}){
+        app.click(i<5?detailRow+i:personalRow+i-5);
         check(app.window(settingsClass)==host&&app.control(detailBack)&&app.visibleControl(detailShown),
               "component detail should remain inside Settings");
+        auto preview=app.control(previewCard);
+        constexpr int kinds[]={0,1,3,5,4,7,8,9};
+        app.until("preview uses selected widget content",[&]{
+            return INT_PTR(GetPropW(preview,L"PreviewKind"))==kinds[i]+1;
+        });
+        if(i==3){
+            app.click(accessory);
+            expectWeather("accessory battery display is opt-in",[](const widgets::State& s){return s.accessoryPower;});
+            app.click(accessory);
+        }
+        if(i>=5)check(app.send(app.control(detailShown),BM_GETCHECK)==BST_UNCHECKED,
+                      "preview enabled a previously hidden widget");
         app.click(detailBack);
         check(app.send(app.control(general),BM_GETCHECK)==BST_CHECKED,"detail did not return to General");
     }
@@ -560,6 +572,22 @@ void exerciseDetails(const Child& app,bool shots){
         return s.stacked(3)&&s.tileGlass[3]==0&&s.tileInk[3]==1&&s.inkMode==0&&
             s.tileGlass[0]==-1&&s.tileInk[0]==-1;
     });
+    const auto preview=app.control(previewCard);
+    const auto compare=app.control(compareBefore);
+    auto waitPreview=[&](int glassPercent,int ink){
+        app.until("material and ink comparison updates the real card preview",[&]{
+            return INT_PTR(GetPropW(preview,L"PreviewMaterial"))==glassPercent+1&&
+                   INT_PTR(GetPropW(preview,L"PreviewInk"))==ink+1;
+        });
+    };
+    waitPreview(0,1);
+    app.send(compare,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(15,10));
+    waitPreview(100,0);
+    expectWeather("comparison did not overwrite the saved style",[](const widgets::State& s){
+        return s.tileGlass[3]==0&&s.tileInk[3]==1;
+    });
+    app.send(compare,WM_CANCELMODE);
+    waitPreview(0,1);
     app.click(followGlass);
     app.click(tileInk);
     expectWeather("weather follows the global material and ink again",[](const widgets::State& s){
@@ -574,7 +602,7 @@ void exerciseDetails(const Child& app,bool shots){
     expectWeather("undo restores both weather widths",[](const widgets::State& s){
         return s.wideAt(3)&&s.wideAt(8)&&s.stacked(3)&&s.slot(3).visible;
     });
-    note("PASS all five detail pages, weather visibility, stacking, local material and ink, resize and undo");
+    note("PASS eight detail pages, in-place comparison, weather visibility, stacking, local material and ink, resize and undo");
 }
 
 void exerciseClockTimer(const Child& app,bool shots){
@@ -596,7 +624,7 @@ void exerciseClockTimer(const Child& app,bool shots){
             return true;
         });
     };
-    app.click(clockTimer);
+    app.click(detailRow);app.click(detailClock+2);app.click(detailBack);
     expectPage("enable countdown as the third clock page",2,true);
     app.pane(catalog);
     const auto library=app.control(libraryId);
@@ -1112,15 +1140,16 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
             return true;
         });
     };
+    app.click(detailRow+1);
     checkTint(app,0);
     app.click(taskTint+2);
     checkTint(app,2);
     app.key(taskTint+2,VK_LEFT);
     checkTint(app,1);
     note("PASS task color follows text by default and selects blue then green by click and keyboard");
-    app.click(201);
+    app.click(detailShown);
     app.until("hide agenda before adding from settings",[&]{return visible(app,initialGroups&~agendaBit);});
-    app.click(95);
+    app.click(detailAction);
     HWND input{};
     app.until("settings opens an inline editor on the restored card",[&]{
         HWND tasks=app.window(cardClass,L"LumaWidgets.Tasks");
@@ -1141,16 +1170,18 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     }
     app.until("calendar returns to front", [&]{return app.window(cardClass,cards[1])&&!app.window(cardClass,cards[2]);});
     app.click(1112);
+    app.click(detailBack);
     app.click(239);
     app.until("enable both device pages via one switch", [&]{return visible(app,allGroups);});
     app.click(204);
     app.until("temporarily hide all groups including weather",[&]{return visible(app,allGroups,true);});
-    check(!IsWindowEnabled(app.visibleControl(209)),"hidden weather still accepts city input");
     app.click(detailRow+2);
     check(!IsWindowEnabled(app.visibleControl(detailAction)),"hidden weather detail still accepts city input");
     app.click(detailBack);
     app.click(204);
-    app.until("restore weather and enable city input",[&]{return visible(app,allGroups)&&IsWindowEnabled(app.visibleControl(209));});
+    app.click(detailRow+2);
+    app.until("restore weather and enable city input",[&]{return visible(app,allGroups)&&IsWindowEnabled(app.visibleControl(detailAction));});
+    app.click(detailBack);
     note("PASS weather controls reflect temporary desktop visibility");
     app.click(208);
     app.until("hide weather individually", [&] { return visible(app,allGroups&~weatherBit); });
@@ -1167,7 +1198,7 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     app.click(201);
     app.until("hide agenda", [&] { return visible(app, clockBit|devicesBit); });
     note("PASS fixed group visibility, disk and actual windows agree");
-    app.click(1111);
+    app.click(detailRow);app.click(detailClock+1);app.click(detailBack);
     app.click(206);
     app.click(301);
     app.slider(widgetScale, 75, 130, 100);
@@ -1225,12 +1256,14 @@ void exercise(const fs::path& exe, const fs::path& dir, bool shots) {
     verifyDates(restarted,dir,events);
     restarted.pane(general);
     note("PASS custom widths and separate calendar events retained after restart");
+    restarted.click(detailRow+1);
     checkTint(restarted,1);
     restarted.click(taskTint);
     checkTint(restarted,0);
     note("PASS task color retained on restart and reset to follow text");
+    restarted.click(detailBack);
     restarted.slider(widgetScale, 75, 130, 75);
-    restarted.click(1110);
+    restarted.click(detailRow);restarted.click(detailClock);restarted.click(detailBack);
     restarted.until("retained widget settings", [&] { return preferences(false); });
     restarted.pins(2);
     restarted.select({0});

@@ -45,6 +45,9 @@ Name: "{userprograms}\LumaTiles"; Filename: "{app}\LumaTiles.exe"; WorkingDir: "
 [Run]
 Filename: "{app}\LumaTiles.exe"; Description: "启动 LumaTiles"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent unchecked
 
+[UninstallRun]
+Filename: "{app}\LumaTiles.exe"; Parameters: "--remove-startup"; Flags: runhidden waituntilterminated skipifdoesntexist; RunOnceId: "LumaTilesLogin"
+
 [Messages]
 SetupAppTitle=安装
 SetupWindowTitle=安装 %1

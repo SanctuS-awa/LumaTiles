@@ -26,7 +26,7 @@ constexpr CatalogItem catalog[]={
     {Kind::Clock,Kind::Clock,L"表盘与数字时钟",L"点按时钟或滚动切换显示方式"},
     {Kind::Calendar,Kind::Tasks,L"日历与提醒事项",L"特殊日期优先显示日历，平时有待办就显示清单"},
     {Kind::Weather,Kind::Weather,L"多城市天气",L""},
-    {Kind::System,Kind::Battery,L"系统状态与电池",L"低电量或接通电源时显示电池"}
+    {Kind::System,Kind::Battery,L"系统状态与电池",L"充电中或低电量时显示电池"}
 };
 constexpr int itemCount=int(std::size(catalog));
 constexpr int clockRow=0;

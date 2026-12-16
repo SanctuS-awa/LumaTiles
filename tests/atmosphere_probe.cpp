@@ -71,9 +71,9 @@ public:
     }
 };
 
-enum class Batch {Wide,Compact,Night};
-constexpr int storm=5,fog=6,night=7;
-constexpr const char* names[]={"","sunny","cloudy","rain","snow","storm","fog","moon"};
+enum class Batch {Wide,Compact,Night,Twilight};
+constexpr int storm=5,fog=6,night=7,sunset=8,melt=9;
+constexpr const char* names[]={"","sunny","cloudy","rain","snow","storm","fog","moon","sunset","melt"};
 struct Tile {
     int fixture{};
     bool compact{};
@@ -97,7 +97,8 @@ std::vector<Tile> arrange(Batch batch,const fs::path& dir){
     State s;
     s.locked=true;
     for(auto& slot:s.slots)slot.visible=false;
-    const int cols=batch==Batch::Night?1:2,rows=batch==Batch::Night?2:3;
+    const bool pair=batch==Batch::Night||batch==Batch::Twilight;
+    const int cols=pair?1:2,rows=pair?2:3;
     const int gutter=4;
     std::vector<Tile> tiles;
     for(s.zoom=100;s.zoom>=minZoom;--s.zoom){
@@ -108,7 +109,7 @@ std::vector<Tile> arrange(Batch batch,const fs::path& dir){
         if(spare<0||cols*pitchX>r.right-r.left)continue;
         for(int i=0;i<cols*rows;++i){
             Tile t;
-            t.fixture=batch==Batch::Night?night:i+1;
+            t.fixture=batch==Batch::Night?night:batch==Batch::Twilight?sunset+i:i+1;
             t.compact=batch==Batch::Compact||(batch==Batch::Night&&i==1);
             t.pad=l.pad;
             if(t.compact)l.w=l.h;
@@ -141,7 +142,8 @@ void verify(const Child& child,const std::vector<Tile>& tiles){
               EqualRect(&actual,&t.expected),t.name()+" moved or resized");
         for(auto& r:previous)check(!IntersectRect(&intersection,&actual,&r),t.name()+" overlaps another window");
         previous.push_back(actual);
-        check(prop(t.hwnd,L"WeatherKind")==ULONG(t.fixture==night?1:t.fixture)&&
+        const int kind=t.fixture==night||t.fixture==sunset?1:t.fixture==melt?4:t.fixture;
+        check(prop(t.hwnd,L"WeatherKind")==ULONG(kind)&&
               prop(t.hwnd,L"HasWallpaper")&&prop(t.hwnd,L"WeatherTime"),t.name()+" lost scene or wallpaper");
     }
 }
@@ -253,7 +255,8 @@ void wipe(const Child& child,const fs::path& output,const Tile& t){
 }
 
 void exercise(const fs::path& exe,const fs::path& output,Batch batch){
-    const auto dir=output/(batch==Batch::Wide?"wide":batch==Batch::Compact?"compact":"night");
+    const auto dir=output/(batch==Batch::Wide?"wide":batch==Batch::Compact?"compact":
+                           batch==Batch::Night?"night":"twilight");
     auto tiles=arrange(batch,dir);
     Child child(exe,dir);
     for(size_t i=0;i<tiles.size();++i){
@@ -309,7 +312,7 @@ int wmain(int argc,wchar_t** argv){
         check(fs::create_directories(output),"refusing existing test directory");
         report.open(output/L"atmosphere-probe.log");
         check(report.good(),"open probe log");
-        for(auto batch:{Batch::Wide,Batch::Compact,Batch::Night})exercise(exe,output,batch);
+        for(auto batch:{Batch::Wide,Batch::Compact,Batch::Night,Batch::Twilight})exercise(exe,output,batch);
         note("PASS all weather previews");
         return 0;
     }catch(const winrt::hresult_error& e){

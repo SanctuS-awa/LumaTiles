@@ -4,6 +4,8 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <string>
+#include <vector>
 
 namespace widgets {
 struct LoadSample {
@@ -21,10 +23,16 @@ struct PowerSample {
     bool charging=false,saver=false;
     bool operator==(const PowerSample&) const = default;
 };
+struct Accessory {
+    std::wstring name;
+    int percent;
+    bool operator==(const Accessory&) const = default;
+};
 struct TelemetryView {
     std::array<LoadSample,30> history{};
     std::uint64_t usedBytes=0,totalBytes=0;
     PowerSample battery;
+    std::vector<Accessory> accessories;
     const LoadSample& load() const { return history.back(); }
     bool operator==(const TelemetryView&) const = default;
 };
@@ -38,11 +46,14 @@ public:
     Telemetry(const Telemetry&) = delete;
     Telemetry& operator=(const Telemetry&) = delete;
     void sample(bool system,bool battery);
+    void accessories(bool enabled,std::uint64_t now);
     void stop();
     const TelemetryView& view() const { return current; }
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
+    struct Devices;
+    std::unique_ptr<Devices> devices;
     TelemetryView current;
 };
 
@@ -52,5 +63,6 @@ struct Engine {std::wstring_view instance;double value;};
 int busyPercent(Times before,Times now);
 int gpuPercent(std::span<const Engine> engines);
 PowerSample power(unsigned line,unsigned flags,unsigned percent,unsigned seconds,bool saver);
+std::vector<Accessory> readAccessories();
 }
 } // namespace widgets

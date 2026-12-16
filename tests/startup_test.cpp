@@ -25,6 +25,28 @@ struct MemoryEntry {
         return writable;
     }
 };
+
+struct MemoryTask {
+    dock::startup::detail::Login state;
+    bool available=true,writable=true;
+    int writes=0,removes=0;
+    bool read(dock::startup::detail::Login& result)const{
+        result=state;
+        return available;
+    }
+    bool put(std::wstring_view path,bool create,bool active=true){
+        if(!writable||create!=state.path.empty())return false;
+        ++writes;
+        state={std::wstring(path),active};
+        return true;
+    }
+    bool remove(std::wstring_view path){
+        if(!writable||path!=state.path)return false;
+        ++removes;
+        state={};
+        return true;
+    }
+};
 }
 
 int main(){
@@ -78,5 +100,42 @@ int main(){
     CHECK(change(lengths,longest,true)&&lengths.line.size()==commandLimit);
     longest.insert(3,1,L'x');
     CHECK(!change(lengths,longest,true)&&lengths.writes==1);
+
+    MemoryEntry old;
+    MemoryTask task;
+    CHECK(!configure(old,task,app,true,true)&&!task.writes&&old.line.empty());
+    CHECK(change(old,app,true));
+    CHECK(!configure(old,task,moved,true,true)&&!task.writes&&enabled(old,app));
+    task.writable=false;
+    CHECK(!configure(old,task,app,true,true)&&enabled(old,app));
+    task.writable=true;
+    old.writable=false;
+    CHECK(!configure(old,task,app,true,true)&&enabled(old,app)&&task.removes==1&&!task.state.active);
+    old.writable=true;
+    old.ignoreChanges=true;
+    CHECK(!configure(old,task,app,true,true)&&enabled(old,app)&&task.removes==2&&!task.state.active);
+    old.ignoreChanges=false;
+    CHECK(configure(old,task,app,true,true)&&old.line.empty()&&task.state.active&&task.state.path==app);
+    const auto writes=task.writes;
+    CHECK(configure(old,task,app,true)&&task.writes==writes);
+    CHECK(configure(old,task,moved,false)&&task.state.active);
+    CHECK(configure(old,task,moved,true)&&task.state.path==moved&&old.line.empty());
+    CHECK(configure(old,task,app,false)&&task.state.path==moved);
+    CHECK(configure(old,task,moved,false)&&task.state.path.empty());
+    task.state={app,false};
+    CHECK(change(old,app,true));
+    CHECK(!configure(old,task,app,true,true)&&!task.state.active&&enabled(old,app));
+    CHECK(configure(old,task,app,true)&&task.state.active&&old.line.empty());
+    CHECK(configure(old,task,app,false)&&task.state.path.empty());
+    task.writable=false;
+    CHECK(configure(old,task,app,true)&&enabled(old,app)&&!task.state.active);
+    CHECK(configure(old,task,app,false)&&old.line.empty());
+    task.available=false;
+    CHECK(configure(old,task,app,true)&&enabled(old,app));
+    CHECK(configure(old,task,app,false)&&old.line.empty());
+    task.available=true;
+    old.line=L"unrelated";
+    task.writable=true;
+    CHECK(!configure(old,task,app,true)&&old.line==L"unrelated"&&task.state.path.empty());
     return 0;
 }

@@ -32,7 +32,7 @@ namespace fixed_stacks {
 // Earlier layouts could have one primary weather card and fifteen extra
 // cities. Reserve the other eight slots for three pairs, music and a timer.
 inline constexpr int maxCities=16;
-static_assert(maxCards>=8+maxCities);
+static_assert(maxCards>=8+maxCities+3);
 
 inline bool sameName(const std::wstring& a,const std::wstring& b){
     return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)==CSTR_EQUAL;
@@ -146,9 +146,16 @@ inline Profile normalize(const State& old,const std::wstring& name){
     const int clock=choose(Kind::Clock,Kind::Clock);
     const int priorClock=old.groupOf(0);
     std::vector<int> clocks{0,7};
-    if(priorClock>=0&&old.stacks[priorClock].hasCountdown()){
-        clocks.push_back(cardCount+int(result.extras.size()));
-        result.extras.push_back({Kind::Clock});
+    // These append-only slots can be interleaved. Keep their original order
+    // so an older timer's removed mask and selection survive every restart.
+    const int timer=priorClock>=0&&old.stacks[priorClock].hasCountdown()?
+        old.stacks[priorClock].members[2]:-1;
+    for(int i=cardCount;i<count;++i){
+        if(i==timer){
+            clocks.push_back(cardCount+int(result.extras.size()));
+            result.extras.push_back({Kind::Clock});
+        }else if(personalKind(old.kindAt(i))&&result.indexOf(old.kindAt(i))<0)
+            result.extras.push_back(old.extras[i-cardCount]);
     }
     group(std::move(clocks),old.countdownAt(clock)?2:int(old.digitalAt(clock)),clock,false,false);
     const int agenda=choose(Kind::Calendar,Kind::Tasks);

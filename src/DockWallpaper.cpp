@@ -7,13 +7,13 @@ void App::wallpaperModeChanged(){
     nextVisibility=0;
     cadence={};
     KillTimer(window,sampleLayer);
-    if(config.wallpaperMode!=2 && sources.hasLayer())
+    if(!power.paused()&&config.wallpaperMode!=2 && sources.hasLayer())
         SetTimer(window,sampleLayer,40,nullptr);
 }
 
 void App::requestFrame(){
     KillTimer(window,sampleLayer);
-    if(config.wallpaperMode==2 || !sources.hasLayer())return;
+    if(power.paused()||config.wallpaperMode==2 || !sources.hasLayer())return;
     if(opaque||blocked()||!gpu){
         SetTimer(window,sampleLayer,1300,nullptr);
         return;
@@ -74,7 +74,7 @@ void App::acceptFrame(){
         ~Release(){reader.release();}
     } release{feed};
     const auto& job=result.request;
-    if(job.generation!=generation)return;
+    if(power.paused()||job.generation!=generation)return;
     KillTimer(window,sampleLayer);
     if(config.wallpaperMode==2)return;
     if(opaque||blocked()||!gpu||sources.layer(job.monitor)!=job.source){
@@ -107,6 +107,7 @@ void App::acceptFrame(){
         if(!misses || target->view()){
             target->stop();
             redraw(~0u);
+            panel.refreshPreview();
         }
         ++misses;
         SetTimer(window,sampleLayer,2000,nullptr);
@@ -126,6 +127,7 @@ void App::acceptFrame(){
         // including static battery readings and cards behind other windows.
         const RECT screen=target->bounds();
         const bool sceneCut=delta.regions.size()==1&&EqualRect(&delta.regions.front(),&screen);
+        if(firstFrame)panel.refreshPreview();
         redraw(firstFrame||sceneCut||!delta.redraw?~0u:delta.redraw);
     }
     if(desk.test){

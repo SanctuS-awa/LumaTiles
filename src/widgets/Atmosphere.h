@@ -45,6 +45,33 @@ inline WeatherLayer forecastLayer(const WeatherView& v){
     }
 }
 
+inline void weatherLight(luma::Frame& frame,const WeatherView& v,ULONGLONG now){
+    frame.weatherDay=v.day?1.f:0.f;
+    frame.solarArc=0.f;
+    if(v.hasSunTimes()){
+        const float minute=v.cityMinute(now);
+        const float rise=float(v.sunrise),set=float(v.sunset);
+        // A continuous arc from left to right and back through local night.
+        // Shape the two twilight transitions without a new timer or I/O.
+        const float daylight=set-rise;
+        const float night=1440.f-daylight;
+        const float sinceRise=minute-rise;
+        const float sinceSet=minute>=set ? minute-set : minute+1440.f-set;
+        const bool daytime=minute>=rise && minute<=set;
+        const float twilight=std::min({35.f,.5f*daylight,.5f*night});
+        const float distance=daytime ? std::min(sinceRise,set-minute) :
+                                       -std::min(sinceSet,night-sinceSet);
+        const float t=std::clamp(.5f+.5f*distance/twilight,0.f,1.f);
+        frame.weatherDay=t*t*(3.f-2.f*t);
+        frame.solarArc=daytime ? 2.f*sinceRise/daylight-1.f : 1.f-2.f*sinceSet/night;
+    }
+    if(frame.weatherKind==float(Sky::Snow)){
+        // Liquid fraction on the snow-covered pane. A sunlit lip also
+        // softens a little around freezing; cold powder remains dry.
+        frame.rainAmount=std::clamp((float(v.temp)+.8f*frame.weatherDay)*.34f,0.f,1.f);
+    }
+}
+
 struct Condensation {
     // Sample in card-local units. Sparse events remain connected even on
     // fast swipes. A leave always ends the stroke, never teleport the brush.
@@ -55,23 +82,27 @@ struct Condensation {
     std::array<Stroke,12> path{};
     int count=0;
     bool connected=false;
+    float lastX=0,lastY=0;
     void end(){connected=false;}
     void reset(){count=0;end();}
-    void trace(float x,float y,ULONGLONG now){
+    bool trace(float x,float y,ULONGLONG now){
+        // Some input drivers report the same pixel continuously. Remember
+        // the tip independently of the film, even after a stroke evaporates.
+        const float dx=x-lastX,dy=y-lastY;
+        if(connected&&dx*dx+dy*dy<1.f)return false;
+        lastX=x;lastY=y;
         float x0=x,y0=y;
         if(connected&&count){
             auto& last=path[count-1];
             if(now-last.born<220){
                 x0=last.x1;y0=last.y1;
-                const float dx=x-x0,dy=y-y0;
-                if(dx*dx+dy*dy<1.f)return;
                 // Fit a short straight span, preserving turns. The length
                 // limit also keeps individual evaporation times local.
                 float vx=x-last.x0,vy=y-last.y0;
                 const float turn=dx*vy-dy*vx,dist=vx*vx+vy*vy;
                 if(dist<=26.f*26.f&&turn*turn<=1.5f*dist&&dx*vx+dy*vy>0){
                     last.x1=x;last.y1=y;last.born=now;
-                    return;
+                    return true;
                 }
             }
         }
@@ -81,6 +112,7 @@ struct Condensation {
         }
         path[count++]={x0,y0,x,y,now};
         connected=true;
+        return true;
     }
     void submit(luma::Frame& frame,ULONGLONG now){
         constexpr ULONGLONG lifetime=4000;
@@ -96,7 +128,6 @@ struct Condensation {
         }
         count=live;
         frame.weatherPad=float(count);
-        if(!count)end();
     }
 };
 } // namespace widgets

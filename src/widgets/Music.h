@@ -12,6 +12,7 @@ struct MusicController {
     void stop(App&);
     void poll(App&);
     void action(App&,int action,HWND owner);
+    void setCoverMode(App&,bool cover);
     std::wstring summary(const App&) const;
 
 private:

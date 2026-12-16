@@ -80,7 +80,10 @@ void taskInput(Art& a,ColorF tint,const TaskLayout& layout){
     const auto& entry=a.v.entry;
     const float x=layout.textLeft,y=layout.inputY,width=layout.inputWidth();
     a.ring(Point2F(layout.bullet,y),8.2f,1.45f,a.subtle);
-    a.stroke(Point2F(x,y+15),Point2F(layout.textRight,y+15),1.3f,alpha(tint,.82f));
+    const auto field=RoundedRect(RectF(x-5,y-15,x+width+6,y+15),12,12);
+    if(!a.v.contrast)a.dc->FillRoundedRectangle(field,a.brush(alpha(a.opposite,.14f)));
+    a.dc->DrawRoundedRectangle(field,a.brush(alpha(a.ink,a.v.contrast?1.f:.22f)),.9f);
+    if(!entry.active)return;
     if(entry.text.empty())a.label(L"输入待办事项",Font::Item,layout.font,x+3,y,width-3,alpha(a.ink,.68f),true);
     // The native Edit supplies UTF-16 selection endpoints. Shape once for
     // both selection and text so emoji and combining marks stay together.
@@ -109,52 +112,61 @@ void Art::tasks(const State& state){
     constexpr int rows=TaskLayout::rows;
     const float left=layout.textLeft,right=layout.textRight;
     const auto tint=state.taskTint&&!v.contrast?ColorF(taskTintRgb(state.taskTint,v.light)):ink;
-    label(L"提醒事项",Font::Title,v.wideCard?17.f:16.f,v.wideCard?18.f:16.f,24,layout.cancelX-24,ink,true);
-    if(v.entry.active){
+    label(L"提醒事项",Font::Title,v.wideCard?16.5f:16.f,v.wideCard?19.f:16.f,24,layout.cancelX-24,ink,true);
+    const float detail=v.detail.value();
+    const auto plus=Point2F(layout.addX,25);
+    detailLayer(*this,detail,plus,.15f+.85f*detail,0,[&]{
         const auto cancel=v.pressed==TaskCancel?ink:subtle;
         stroke(Point2F(layout.cancelX-5,20),Point2F(layout.cancelX+5,30),1.8f,cancel);
         stroke(Point2F(layout.cancelX-5,30),Point2F(layout.cancelX+5,20),1.8f,cancel);
-        taskMark(*this,Point2F(layout.addX,25),tint,2.35f,v.entry.valid?1.f:.35f,1.45f);
         taskInput(*this,tint,layout);
-    }else{
+    });
+    taskMark(*this,plus,tint,2.35f,detail*(v.entry.valid?1.f:.35f),1.f+.45f*detail);
+    if(detail<1){
         // An unfilled plus lets the card's own glass show through.
-        const auto plus=Point2F(layout.addX,25);
-        const float r=v.pressed==Add?5.8f:7.3f;
+        const float r=(v.pressed==Add?5.8f:7.3f)*(1.f-detail*.55f);
         for(int pass=v.contrast?1:0;pass<2;++pass){
-            const auto color=pass?tint:alpha(opposite,.26f);
+            const auto color=alpha(pass?tint:alpha(opposite,.26f),1-detail);
             const float w=pass?2.25f:3.45f;
-            stroke(Point2F(plus.x-r,plus.y),Point2F(plus.x+r,plus.y),w,color);
-            stroke(Point2F(plus.x,plus.y-r),Point2F(plus.x,plus.y+r),w,color);
+            const float x=r*std::cos(detail*.7854f),y=r*std::sin(detail*.7854f);
+            stroke(Point2F(plus.x-x,plus.y-y),Point2F(plus.x+x,plus.y+y),w,color);
+            stroke(Point2F(plus.x+y,plus.y-x),Point2F(plus.x-y,plus.y+x),w,color);
         }
         focus(Add,RectF(plus.x-15,10,plus.x+15,40),15);
         if(!count){
-            ring(Point2F(layout.bullet,layout.inputY),8.2f,1.45f,subtle);
-            label(L"添加第一条待办",Font::Item,layout.font,left,layout.inputY,layout.textWidth(),subtle,true);
+            detailLayer(*this,std::max(0.f,1-2*detail),plus,1,8*detail,[&]{
+                ring(Point2F(layout.bullet,layout.inputY),8.2f,1.45f,subtle);
+                label(L"添加第一条待办",Font::Item,layout.font,left,layout.inputY,layout.textWidth(),subtle,true);
+            });
             return;
         }
     }
     const int first=std::clamp(v.firstTask,0,std::max(0,count-rows));
-    const int capacity=v.entry.active?2:rows;
+    const int capacity=detail>=1.f?2:rows;
     for(int i=0;i<capacity&&first+i<count;++i){
         int id=first+i;
         if(v.entry.task>=first&&id>=v.entry.task)++id;
         if(id>=count)break;
         const auto& task=state.tasks[id];
-        const Box b=v.entry.active?layout.row(i+1,3):layout.row(i,count);
+        const Box b=layout.row(i,count);
         const float y=(b.top+b.bottom)/2;
-        if(i>0)dc->DrawLine(Point2F(left,b.top),Point2F(right,b.top),brush(alpha(ink,.17f)),.7f);
-        focus(id,b);
-        taskBullet(*this,id,task.done,Point2F(layout.bullet,y),tint);
-        auto glyphs=resources.layout({Font::Item,layout.font,true},task.text,layout.textWidth());
-        drawText(glyphs.Get(),Point2F(left,y-40),layout.font,task.done&&!v.contrast?alpha(ink,.68f):ink);
-        if(task.done&&!v.contrast){
-            DWRITE_TEXT_METRICS m{};
-            check(glyphs->GetMetrics(&m));
-            float amount=1;
-            for(auto& e:v.effects)if(e.id==id)amount=easeTask((e.progress-.48f)/.46f);
-            if(amount>0)dc->DrawLine(Point2F(left,y+.5f),Point2F(left+std::min(m.width,layout.textWidth())*amount,y+.5f),
-                                    brush(alpha(ink,.55f)),1.1f);
-        }
+        const float target=layout.inputY+(i+1)*36;
+        const float shift=detail*(i<2?target-y:9);
+        detailLayer(*this,i<2?1.f:std::max(0.f,1.f-2.f*detail),plus,1.f,shift,[&]{
+            if(i>0)dc->DrawLine(Point2F(left,b.top),Point2F(right,b.top),brush(alpha(ink,.13f)),.7f);
+            focus(id,b);
+            taskBullet(*this,id,task.done,Point2F(layout.bullet,y),tint);
+            auto glyphs=resources.layout({Font::Item,layout.font,true},task.text,layout.textWidth());
+            drawText(glyphs.Get(),Point2F(left,y-40),layout.font,task.done&&!v.contrast?alpha(ink,.68f):ink);
+            if(task.done&&!v.contrast){
+                DWRITE_TEXT_METRICS m{};
+                check(glyphs->GetMetrics(&m));
+                float amount=1;
+                for(auto& e:v.effects)if(e.id==id)amount=easeTask((e.progress-.48f)/.46f);
+                if(amount>0)dc->DrawLine(Point2F(left,y+.5f),Point2F(left+std::min(m.width,layout.textWidth())*amount,y+.5f),
+                                        brush(alpha(ink,.55f)),1.1f);
+            }
+        });
     }
     if(count>rows&&!v.entry.active&&(v.hover>0||v.focus>=0)){
         constexpr float track=101;

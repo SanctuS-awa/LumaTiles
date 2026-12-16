@@ -1,9 +1,21 @@
 #include "Countdown.h"
+#include "DetailMotion.h"
 #include <iostream>
 using namespace widgets;
 #define CHECK(...) do{if(!(__VA_ARGS__)){std::cerr<<"Failure at "<<__LINE__<<" "<<#__VA_ARGS__<<'\n';return 1;}}while(false)
 
 int main(){
+    DetailMotion motion;
+    CHECK(!motion.tick(.03f,false)&&motion.value()==0);
+    motion.open=true;
+    CHECK(motion.tick(.16f,false)&&motion.value()==.5f);
+    motion.open=false;
+    CHECK(motion.tick(.08f,false)&&motion.value()==.15625f);
+    motion.open=true;
+    CHECK(motion.tick(.08f,false)&&motion.value()==.5f);
+    CHECK(!motion.tick(.5f,false)&&motion.value()==1);
+    motion.open=false;
+    CHECK(!motion.tick(0,true)&&motion.value()==0);
     Countdown timer;
     CHECK(timer.face(0)==TimerFace{TimerPhase::Ready,300,300});
     CHECK(!timer.wakeIn(0,true)&&!timer.wakeIn(0,false));

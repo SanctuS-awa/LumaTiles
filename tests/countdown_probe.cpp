@@ -2,7 +2,7 @@
 
 namespace {
 constexpr PCWSTR countdownTitle=L"LumaWidgets.Clock.9", digitalTitle=L"LumaWidgets.Clock.7";
-constexpr int showSettings=100, enableTimer=1405, toggleDesktop=204;
+constexpr int showSettings=100, timeDetail=1400, enableTimer=1432, detailBack=1410, toggleDesktop=204;
 
 int secondsLeft(HWND card){return int(INT_PTR(GetPropW(card,L"CountdownSeconds")))-1;}
 TimerPhase phase(HWND card){return TimerPhase(INT_PTR(GetPropW(card,L"CountdownPhase")));}
@@ -43,12 +43,14 @@ void run(const fs::path& exe,const fs::path& dir,bool capture){
     const auto bounds=app.body(app.card(clockTitle));
     app.send(app.dock(),WM_COMMAND,showSettings);
     HWND button{};
-    app.until("countdown control in general settings",[&]{
+    app.until("time detail in general settings",[&]{
         if(!app.settings())return false;
-        button=GetDlgItem(app.settings(),enableTimer);
+        button=GetDlgItem(app.settings(),timeDetail);
         return app.owns(button)&&IsWindowVisible(button)&&IsWindowEnabled(button);
     });
     app.send(button,BM_CLICK);
+    app.send(GetDlgItem(app.settings(),enableTimer),BM_CLICK);
+    app.send(GetDlgItem(app.settings(),detailBack),BM_CLICK);
     auto timer=timerPage(app,"countdown joins the clock group in place");
     require(same(bounds,app.body(timer)),"countdown moved the clock");
     const auto undo=GetDlgItem(app.settings(),1416);
@@ -59,6 +61,8 @@ void run(const fs::path& exe,const fs::path& dir,bool capture){
                same(bounds,app.body(app.card(clockTitle)));
     });
     app.send(button,BM_CLICK);
+    app.send(GetDlgItem(app.settings(),enableTimer),BM_CLICK);
+    app.send(GetDlgItem(app.settings(),detailBack),BM_CLICK);
     timer=timerPage(app,"timer can be re-added after undo");
     if(app.settings())app.send(app.settings(),WM_CLOSE);
     waitFor(app,timer,TimerPhase::Ready,300,"5 minute default");
@@ -108,6 +112,16 @@ void run(const fs::path& exe,const fs::path& dir,bool capture){
     resumed.tap(timer,109,113);
     waitFor(resumed,timer,TimerPhase::Running,-1,"resume countdown");
     resumed.until("resumed clock ticks",[&]{return secondsLeft(timer)<held;});
+    const int beforeSleep=secondsLeft(timer);
+    resumed.send(resumed.dock(),WM_POWERBROADCAST,PBT_APMSUSPEND);
+    require(!IsWindowVisible(timer),"timer visible while suspended");
+    Sleep(1250);
+    require(secondsLeft(timer)==beforeSleep,"timer kept painting during suspend");
+    resumed.send(resumed.dock(),WM_POWERBROADCAST,PBT_APMRESUMEAUTOMATIC);
+    resumed.until("elapsed time accounted for on wake",[&]{
+        return IsWindowVisible(timer)&&secondsLeft(timer)<beforeSleep&&phase(timer)==TimerPhase::Running;
+    });
+    note("PASS countdown catches up after simulated sleep");
     if(capture){Sleep(2200);captureTimer(resumed,timer,dir/L"countdown-running.png");}
     int before=secondsLeft(timer);
     wheelPage(resumed,timer,-WHEEL_DELTA);

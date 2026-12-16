@@ -49,6 +49,12 @@ int main(int argc,char** argv) try {
 
     if(argc>1&&std::string_view(argv[1])=="--live"){
         Telemetry sampler;
+        auto connected=readAccessories();
+        std::cout<<"connected devices reporting power="<<connected.size()<<std::endl;
+        for(const auto& d:connected)VERIFY(!d.name.empty()&&d.percent>=0&&d.percent<=100);
+        sampler.accessories(true,1);
+        sampler.accessories(false,2);
+        VERIFY(sampler.view().accessories.empty());
         for(int i=0;i<4;++i){
             if(i)std::this_thread::sleep_for(1600ms);
             sampler.sample(true,true);

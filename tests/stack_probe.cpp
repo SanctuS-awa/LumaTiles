@@ -241,6 +241,20 @@ void fixedGroups(const fs::path& exe,const fs::path& dir,bool shots){
     });
     if(shots)capturePage(app,app.card(batteryCard),dir/L"stack-battery.png");
     app.open();
+    auto battery=app.card(batteryCard);
+    app.until("edit controls ready",[&]{return GetPropW(battery,L"WidgetEditing")&&!GetPropW(battery,L"StackSliding");});
+    const int inset=MulDiv(6,bounds.bottom-bounds.top,side);
+    const auto minus=clientPoint(battery,{bounds.left+inset,bounds.top+inset});
+    const auto away=clientPoint(battery,center(bounds));
+    app.send(battery,WM_LBUTTONDOWN,MK_LBUTTON,minus);
+    if(INT_PTR(GetPropW(battery,L"GlassMotion"))==2)
+        app.until("press contracts toward minus",[&]{return INT_PTR(GetPropW(battery,L"GlassReveal"))>=55;});
+    app.send(battery,WM_MOUSEMOVE,MK_LBUTTON,away);
+    app.send(battery,WM_LBUTTONUP,0,away);
+    app.until("cancelled minus settles",[&]{return !GetPropW(battery,L"GlassReveal")&&!GetPropW(battery,L"GlassMoving");});
+    app.expect("cancel minus without moving or removing card",[&](const State& s){
+        return app.card(batteryCard)==battery&&s.stacks[3].included(1)&&same(bounds,app.body(battery));
+    });
     app.tap(app.card(batteryCard),6,6);
     app.expect("minus removes only battery and shows system in place",[&](const State& s){
         return windowsMatch(app,s)&&s.stacks[3].enabled&&!s.stacks[3].included(1)&&s.slot(5).visible&&

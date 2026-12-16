@@ -73,8 +73,21 @@ void App::rebuild(bool warp){
     if(desk.awake)desk.resetGraphics(*gpu);
     if(active)wallpaperModeChanged();
     wallpaperDirty=true;
-    icons();
+    if(active)icons(); // arranged() supplies the initial icons.
     dirty=true;
+}
+void App::recoverGraphics(bool warp){
+    KillTimer(window,recover);
+    if(power.paused())return;
+    ++resets;
+    try{rebuild(warp);}
+    catch(...){
+        // The graphics adapter may still be coming online after resume.
+        // Keep the UI message loop alive while waiting for a usable device.
+        visual.reset();
+        gpu.reset();
+        SetTimer(window,recover,warp?5000:1100,nullptr);
+    }
 }
 void App::icons(){
     if(!visual)return;
@@ -128,7 +141,7 @@ void App::setGlassPercent(int percent,bool commit){
 
 // Keep fullscreen detection for the widgets, without listening for mouse
 // input while the user has explicitly hidden the Dock.
-void App::syncEdge(){edge.setBusy(config.hidden||locked||asleep||busy());}
+void App::syncEdge(){edge.setBusy(config.hidden||power.paused()||busy());}
 bool App::ensureEdge(){
     if(!edge.online()&&!edge.start(window,border,true)){
         SetTimer(window,retryEdge,5000,nullptr);
@@ -161,9 +174,9 @@ void App::policy(){
     syncEdge();
     const bool enteringFull=!full&&edge.fullscreen();
     full=edge.fullscreen();
-    desk.pause(asleep||locked,full?monitor:nullptr);
+    desk.pause(power.paused(),full?monitor:nullptr);
     if(blocked()||config.hidden){
-        if(modal&&(locked||asleep||enteringFull))EndMenu();
+        if(modal&&(power.paused()||enteringFull))EndMenu();
         if(gesture||keys||hover||insert>=0)cancel();
         raised=animating=false;
         if(layer)lower();
@@ -204,6 +217,7 @@ void App::reveal(){
 }
 
 void App::queueWallpaper(UINT delay){
+    if(power.paused())return;
     // Collapse repeated shell broadcasts during a transition.
     const auto now=GetTickCount64();
     if(!firstSignal)firstSignal=now;
@@ -219,6 +233,7 @@ void App::refreshWallpaper(bool manualRequest){
     if(hadLayer!=sources.layer(monitor))panel.sync();
     wallpaperModeChanged();
     wallpaperDirty=dirty=true;
+    panel.refreshPreview();
     // Even a fully covered Dock must wake its visible cards. Do not
     // reposition the cards, interrupt a gesture or restart their timers.
     desk.backgrounds.clear();
@@ -359,23 +374,28 @@ void App::loop(){
         if(draw)signals[n++]=gpu->ready();
         if(gpu)n+=desk.collect(signals+n,pending+n);
         DWORD result=MsgWaitForMultipleObjectsEx(n,signals,n?3000:INFINITE,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-        if(result==WAIT_FAILED)throw std::runtime_error("DXGI wait failed");
         if(result==n)continue;
         try{
+            if(result==WAIT_FAILED)throw std::runtime_error("DXGI wait failed");
             if(result==WAIT_TIMEOUT || result>=n)throw std::runtime_error("DXGI timeout");
             // Consume each swap chain's frame token once. A busy Dock must not
             // starve a clock tick, and an idle calendar needs no backbuffer.
             for(DWORD k=0;k<n;k++)if(k==result||WaitForSingleObject(signals[k],0)==WAIT_OBJECT_0){
-                if(pending[k])pending[k]->draw();else paint();
+                if(pending[k]){
+                    pending[k]->draw();
+                    panel.cardPresented(pending[k]->index);
+                }else paint();
             }
             failures=0;
         }catch(...){
-            if(++failures>2)throw;
-            ++resets;
-            try{rebuild(failures>1);}
-            catch(...){
-                visual.reset();gpu.reset();SetTimer(window,recover,1100,nullptr);
-            }
+            if(++failures>2){
+                // Repeated loss during display re-enumeration must not turn
+                // into a tight device recreation loop or terminate the app.
+                visual.reset();
+                gpu.reset();
+                SetTimer(window,recover,5000,nullptr);
+                failures=0;
+            }else recoverGraphics(failures>1);
         }
     }
     writeStats(L"end.txt");
@@ -384,6 +404,10 @@ void App::loop(){
 int App::run(){
     int argc=0;
     auto args=CommandLineToArgvW(GetCommandLineW(),&argc);
+    if(args&&argc==2&&!wcscmp(args[1],L"--remove-startup")){
+        LocalFree(args);
+        return startup::setEnabled(false)?0:1;
+    }
     folder=dataFolder();
     bool widgetTest=false,widgetPreview=false,openPanel=false,loginStart=false,musicTest=false,musicLive=false,quitExisting=false;
     for(int i=1;i<argc;i++){
@@ -443,7 +467,6 @@ int App::run(){
         wc.lpszClassName,L"LumaTiles",WS_POPUP,0,0,120,100,nullptr,nullptr,instance,this);
     if(!window)throw std::runtime_error("Cannot create LumaTiles");
     SetPropW(window,identity.c_str(),HANDLE(1));
-    place();
     rebuild(false);
     work.start(window,folder);
     arranged();
@@ -456,11 +479,14 @@ int App::run(){
         if(insert!=next){insert=next;syncEdge();dirty=true;hideTip();}
     });
     if(!oleDrop)DragAcceptFiles(window,TRUE);
-    WTSRegisterSessionNotification(window,NOTIFY_FOR_THIS_SESSION);
-    trayIcon();
+    if(loginStart&&!FindWindowW(L"Shell_TrayWnd",nullptr))SetTimer(window,retryTray,800,nullptr);
+    else trayIcon();
     SetWindowPos(window,luma::desktop::anchor(),0,0,0,0,stack|(config.hidden?0:SWP_SHOWWINDOW));
     if(!ensureEdge())notify(L"边缘唤出暂不可用，正在重试。可从通知区域显示程序坞。");
     active=true;
+    WTSRegisterSessionNotification(window,NOTIFY_FOR_THIS_SESSION);
+    displayNotice=RegisterPowerSettingNotification(window,&GUID_SESSION_DISPLAY_STATUS,DEVICE_NOTIFY_WINDOW_HANDLE);
+    sourceNotice=RegisterPowerSettingNotification(window,&GUID_ACDC_POWER_SOURCE,DEVICE_NOTIFY_WINDOW_HANDLE);
     sources.poll();
     SetTimer(window,checkSource,2000,nullptr);
     desk.sharedWallpaper=[this](HMONITOR m)->luma::Backdrop*{
@@ -493,6 +519,11 @@ int App::run(){
     policy();
     wallpaperModeChanged();
     if(!isolated&&!config.hidden&&!loginStart)reveal();
+    // Only an actual legacy login can migrate an existing opt-in. Defer COM
+    // until the first frames have been submitted. No scheduler call thereafter.
+    migrationPending=loginStart&&!isolated&&startup::hasLegacyEntry();
+    if(migrationPending)
+        SetTimer(window,migrateStartup,2000,nullptr);
     if(openPanel)showSettings();
     if(stats){SetTimer(window,100,3000,nullptr);SetTimer(window,101,10000,nullptr);}
     loop();
@@ -508,6 +539,8 @@ App::~App(){
     if(window){
         if(oleDrop)RevokeDragDrop(window);
         WTSUnRegisterSessionNotification(window);
+        if(displayNotice)UnregisterPowerSettingNotification(displayNotice);
+        if(sourceNotice)UnregisterPowerSettingNotification(sourceNotice);
         Shell_NotifyIconW(NIM_DELETE,&tray);
         RemovePropW(window,identity.c_str());
         visual.reset();gpu.reset();

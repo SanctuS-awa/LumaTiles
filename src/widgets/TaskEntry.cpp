@@ -24,6 +24,7 @@ std::wstring cleanEntry(std::wstring raw){
 // clipboard operations. DirectWrite paints its contents into the same glass
 // swap chain as the remaining rows. There is no separate task dialog.
 void Card::layoutEntry(){
+    if(view.kind==Kind::Note)return layoutNote();
     if(!edit)return;
     const TaskLayout fields(view.wideCard);
     auto at=[&](float v){return px(layout.scale*v);};
@@ -42,7 +43,7 @@ void Card::layoutEntry(){
 
 int Card::commitOtherEntries(int task){
     const int count=int(app->state.tasks.size());
-    for(auto& c:app->cards)if(&c!=this&&c.edit)c.finishEntry(true,false);
+    for(auto& c:app->cards)if(&c!=this&&c.view.kind==Kind::Tasks&&c.edit)c.finishEntry(true,false);
     // A newly committed row is prepended to the shared list.
     return task>=0&&task<count?task+int(app->state.tasks.size())-count:task;
 }
@@ -77,15 +78,17 @@ void Card::beginEntry(int taskIndex,HWND owner){
     layoutEntry();
     SendMessageW(edit,EM_SETLIMITTEXT,120,0);
     if(taskIndex>=0)SetWindowTextW(edit,state.tasks[taskIndex].text.c_str());
+    else if(!taskDraft.empty())SetWindowTextW(edit,taskDraft.c_str());
     SetWindowPos(hwnd,HWND_TOP,0,0,0,0,stackFlags|SWP_SHOWWINDOW);
     ShowWindow(edit,SW_SHOWNA);
     SetForegroundWindow(hwnd);
     SetFocus(edit);
-    SendMessageW(edit,EM_SETSEL,0,-1);
+    SendMessageW(edit,EM_SETSEL,taskIndex<0?WPARAM(taskDraft.size()):0,-1);
     readEntry();
 }
 
 void Card::readEntry(){
+    if(view.kind==Kind::Note)return readNote();
     if(!edit)return;
     auto& e=view.entry;
     wchar_t text[121]{};
@@ -112,6 +115,7 @@ void Card::readEntry(){
 }
 
 void Card::finishEntry(bool accept,bool restore){
+    if(view.kind==Kind::Note)return finishNote(accept,restore);
     if(!edit)return;
     const int editId=view.entry.task;
     auto text=cleanEntry(view.entry.text);
@@ -123,6 +127,10 @@ void Card::finishEntry(bool accept,bool restore){
     DestroyWindow(child);
     if(editFont)DeleteObject(editFont);
     editFont=nullptr;
+    if(editId<0){
+        if(accept)taskDraft.clear();
+        else taskDraft=std::move(view.entry.text);
+    }
     view.entry={};composing=false;
     view.hovered=None;over=false;
     if(accept&&!text.empty()){

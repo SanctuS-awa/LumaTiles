@@ -14,24 +14,27 @@ void SettingsWindow::drawWidgetPane(HDC out){
     };
     if(widgetPane==Sizes){
         text(250,72,245,30,L"组件尺寸",heading,c.ink);
-        card(contentX,contentW,380);
-        const PCWSTR descriptions[][2]={{L"表盘或数字时钟",nullptr},
+        card(contentX,contentW,448);
+        const PCWSTR descriptions[][2]={{L"表盘、数字时钟或倒计时",nullptr},
             {L"紧凑月历与清单",L"可显示特殊日期列表与较长的事项"},
             {L"当前天气与高低温",L"当前天气与六小时预报"},
             {L"当前用量与电量",L"资源用量趋势与电池状态"},
-            {nullptr,L"封面、歌词和播放控制"}};
+            {nullptr,L"封面、歌词和播放控制"},
+            {L"文件列表",L"更长的文件名"},
+            {L"方形取景",L"横幅取景"},
+            {L"随手记下一句话",L"每行容纳更多文字"}};
         for(int i=0;i<int(std::size(widgetRows));++i){
             const auto& item=widgetRows[i];
-            const int mid=143+i*76;
-            if(i)divider(311,mid-38,477);
-            const bool wide=groupWide(item.index);
+            const int mid=133+i*56;
+            if(i)divider(311,mid-28,477);
+            const bool wide=groupWide(item.kind);
             badge(out,rect(269,mid-15,30,30),item.hue,item.icon,glyph,contrast);
             text(314,mid-23,230,25,item.title,heading,c.ink);
             text(314,mid,235,22,descriptions[i][wide],captionFont,c.muted);
             if(i==0||i==4)
                 text(565,mid-14,216,28,wide?L"固定为 1 × 2":L"固定为 1 × 1",body,c.muted,DT_RIGHT);
         }
-        text(251,495,550,27,L"同组的卡片共用尺寸。整体缩放可在「常规」中调整。",captionFont,c.muted);
+        text(251,557,550,27,L"同组的卡片共用尺寸。整体缩放可在「常规」中调整。",captionFont,c.muted);
         return;
     }
     text(250,72,260,30,editingDate<0?L"标记日期":L"编辑日期",heading,c.ink);

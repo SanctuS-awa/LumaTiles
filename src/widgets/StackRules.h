@@ -3,20 +3,21 @@
 #include <algorithm>
 
 namespace widgets {
-// Decisions are independent of HWND lifetime and rendering. A power event
-// during a manual hold is consumed, not replayed five minutes later.
 struct StackTiming {
-    ULONGLONG holdUntil=0,plugUntil=0;
-    int line=-1;
-    void manual(ULONGLONG now){holdUntil=now+300000;plugUntil=0;}
-    Kind device(ULONGLONG now,int ac,int percent,bool present){
-        if(present&&line==0&&ac==1&&now>=holdUntil)plugUntil=now+8000;
-        if(ac==0||!present)plugUntil=0;
-        if(ac==0||ac==1)line=ac;
-        const bool low=percent>=0&&percent<20;
-        return present&&(low||now<plugUntil)?Kind::Battery:Kind::System;
-    }
+    ULONGLONG holdUntil=0;
+    void manual(ULONGLONG now){holdUntil=now+300000;}
 };
+
+// Recompute from the current reading, including at startup, after a manual
+// hold or on resume. AC alone can mean charge limiting or a full battery.
+inline Kind devicePage(const SYSTEM_POWER_STATUS& power,Kind current){
+    if(power.BatteryFlag==BATTERY_FLAG_UNKNOWN)return current;
+    if((power.BatteryFlag&BATTERY_FLAG_NO_BATTERY)||power.BatteryLifePercent==100)return Kind::System;
+    const bool charging=power.ACLineStatus!=AC_LINE_OFFLINE&&
+        (power.BatteryFlag&BATTERY_FLAG_CHARGING)!=0;
+    if(charging||power.BatteryLifePercent<20)return Kind::Battery;
+    return power.BatteryLifePercent>100?current:Kind::System;
+}
 
 inline Kind agendaPage(const State& s,const SYSTEMTIME& today){
     for(const auto& d:s.dates)

@@ -1,4 +1,5 @@
-// Offline by default. --capture only saves our synthetic track's music HWND.
+// Offline by default. --capture saves only the isolated synthetic music
+// card and its own settings window.
 // --live observes an existing NetEase session with online matching enabled.
 // It never captures content or sends any command to the real player.
 // --live-meter records only the bar region, with online lookup disabled.
@@ -62,6 +63,12 @@ public:
         return player?find(L"STATIC",fixture::window):find(L"LumaDock.Window");
     }
     HWND card()const{return find(L"LumaWidgets.Card",L"LumaWidgets.Music");}
+    LRESULT send(HWND w,UINT msg,WPARAM wp=0)const{
+        DWORD_PTR result{};
+        check(owns(w)&&SendMessageTimeoutW(w,msg,wp,0,SMTO_BLOCK|SMTO_ABORTIFHUNG,
+                                           5000,&result),"cannot operate isolated music settings");
+        return LRESULT(result);
+    }
     void tell(UINT cmd,WPARAM position)const{
         HWND w=root();
         check(player&&owns(w)&&PostMessageW(w,cmd,position,0),"test publisher unavailable");
@@ -82,9 +89,8 @@ public:
     }
 };
 
-// Only create a capture item for the verified synthetic session's music
-// card. Preserve the compositor's original alpha outside the glass surface.
-void capture(const Child& owner,HWND w,const fs::path& path,bool night){
+// Preserve the compositor's original alpha outside the glass surface.
+std::vector<BYTE> capture(const Child& owner,HWND w,const fs::path& path,bool night){
     check(owner.owns(w)&&owner.card()==w&&IsWindowVisible(w)&&GetPropW(w,L"MusicConnected"),
           "capture target changed");
     auto [sw,sh,pixels]=window_probe::capture(owner,w,path);
@@ -104,6 +110,17 @@ void capture(const Child& owner,HWND w,const fs::path& path,bool night){
     }
     note("cover red - blue = "+std::to_string(warmth/samples));
     check((night?-warmth:warmth)>samples*15,"rendered artwork mismatch");
+    // Sample clear glass between metadata and lyrics, outside both cover
+    // bounds. A change of layout must not tint the wallpaper behind the text.
+    std::vector<BYTE> glass;
+    for(int y=60;y<65;++y)for(int x=128;x<280;++x){
+        const auto px=int(sw)/2+MulDiv(x-widgets::wide/2,sh,h);
+        const auto py=int(sh)/2+MulDiv(y-widgets::side/2,sh,h);
+        check(UINT(px)<sw&&UINT(py)<sh,"unexpected background position");
+        const auto p=pixels.data()+4*(sw*py+px);
+        glass.insert(glass.end(),p,p+3);
+    }
+    return glass;
 }
 
 LPARAM pointOnCard(const Child& owner,HWND card,int x,int y){
@@ -116,14 +133,70 @@ LPARAM pointOnCard(const Child& owner,HWND card,int x,int y){
     return MAKELPARAM(px,py);
 }
 
-void click(const Child& owner,HWND card,int x){
-    const auto point=pointOnCard(owner,card,x,140);
+void click(const Child& owner,HWND card,int x,int y=140){
+    const auto point=pointOnCard(owner,card,x,y);
     for(auto msg:{WM_MOUSEMOVE,WM_LBUTTONDOWN,WM_LBUTTONUP}){
         DWORD_PTR result{};
         check(owner.owns(card)&&SendMessageTimeoutW(card,msg,msg==WM_LBUTTONDOWN?MK_LBUTTON:0,
               point,SMTO_ABORTIFHUNG|SMTO_ERRORONEXIT,2000,&result),"card input");
     }
     if(owner.owns(card))PostMessageW(card,WM_MOUSELEAVE,0,0);
+}
+
+void musicModes(const Child& app,const fs::path& data,const fs::path& out,bool snapshots,bool restored){
+    constexpr int lyrics=1490,art=1491,preview=1471;
+    const auto card=app.card();
+    const auto prop=[](HWND w,PCWSTR key){return INT_PTR(GetPropW(w,key));};
+    app.send(app.root(),WM_COMMAND,100);
+    HWND settings{};
+    until([&]{return (settings=app.find(L"LumaTiles.Settings"))&&IsWindowVisible(settings);},
+          "music settings did not open");
+    auto control=[&](int id){
+        HWND w{};
+        until([&]{return app.owns(settings)&&(w=GetDlgItem(settings,id))&&app.owns(w)&&
+                         IsWindowVisible(w)&&IsWindowEnabled(w);},
+              ("missing music control "+std::to_string(id)).c_str());
+        return w;
+    };
+    app.send(control(1203),BM_CLICK);
+    app.send(control(1404),BM_CLICK);
+    const HWND smallCover=control(lyrics),largeCover=control(art),tile=control(preview);
+    auto verify=[&](bool expanded,const char* message){
+        until([&]{
+            return app.owns(card)&&prop(card,L"MusicConnected")&&prop(card,L"MusicCover")&&
+                prop(card,L"DetailPhase")==int(expanded)*1000&&prop(tile,L"PreviewFrame")>0&&
+                prop(tile,L"PreviewKind")==int(widgets::Kind::Music)+1&&
+                prop(tile,L"MusicCoverMode")==int(expanded)&&
+                app.send(smallCover,BM_GETCHECK)==(expanded?BST_UNCHECKED:BST_CHECKED)&&
+                app.send(largeCover,BM_GETCHECK)==(expanded?BST_CHECKED:BST_UNCHECKED);
+        },message);
+        widgets::State saved;
+        check(widgets::loadState(data,saved)&&saved.musicCover==expanded&&!saved.musicOnline&&
+              saved.slots[int(widgets::Kind::Music)].visible,"music layout or unrelated preference not saved");
+        note(std::string("PASS ")+message);
+    };
+    verify(restored,restored?"cover layout retained on restart":"lyrics layout selected by default");
+    if(!restored){
+        auto shot=[&](PCWSTR file){
+            if(!snapshots)return;
+            Sleep(350);
+            check(app.owns(settings)&&settings==app.find(L"LumaTiles.Settings")&&IsWindowVisible(tile)&&
+                  prop(card,L"MusicConnected")&&!prop(card,L"MusicPlaying"),"lost synthetic settings target");
+            window_probe::capture(app,settings,out/file);
+        };
+        app.send(largeCover,BM_CLICK);
+        verify(true,"settings selects cover on preview and desktop");
+        shot(L"music-settings-cover.png");
+        app.send(smallCover,BM_CLICK);
+        verify(false,"settings selects lyrics on preview and desktop");
+        shot(L"music-settings.png");
+        click(app,card,38,36);
+        verify(true,"clicking artwork updates open settings to cover");
+        click(app,card,88,92);
+        verify(false,"clicking artwork updates open settings to lyrics");
+    }
+    app.send(settings,WM_CLOSE);
+    until([&]{return !app.owns(settings)||!IsWindowVisible(settings);},"settings did not close");
 }
 
 void run(const fs::path& exe,const fs::path& player,const fs::path& out,bool snapshots,bool live,bool meterOnly){
@@ -257,6 +330,21 @@ void run(const fs::path& exe,const fs::path& player,const fs::path& out,bool sna
         check(!playing()&&std::abs(paused-position())<=75,"pause clock");
         check(meter()==0&&duration()==60000,"pause meter or duration");
         record("PASS pause from widget, meter at rest and duration retained");
+        click(app,card,38,36);
+        until([&]{return prop(L"DetailPhase")==1000;},"immersive cover did not expand");
+        check(!playing()&&std::abs(paused-position())<=75,"expanding cover changed paused playback");
+        std::vector<BYTE> expandedGlass;
+        if(snapshots){
+            Sleep(300);
+            expandedGlass=capture(app,card,out/L"music-immersive.png",false);
+        }
+        click(app,card,88,92);
+        until([&]{return !prop(L"DetailPhase");},"immersive cover did not retract");
+        check(!playing()&&!prop(L"MusicLyricHover"),"large cover hit the lyric controls");
+        record("PASS enlarged real cover and collapsed by clicking its lower half");
+        musicModes(app,data,out,snapshots,false);
+        check(!playing()&&std::abs(paused-position())<=75&&line()==1&&meter()==0,
+              "switching layouts disturbed paused playback or lyrics");
         if(snapshots){
             // A local mouse-move message targets the isolated card without
             // moving the user's cursor, pressing a button or opening a menu.
@@ -264,7 +352,13 @@ void run(const fs::path& exe,const fs::path& player,const fs::path& out,bool sna
             check(app.owns(card)&&PostMessageW(card,WM_MOUSEMOVE,0,point),"hover lyric");
             until([&]{return prop(L"MusicLyricHover")!=0;},"lyric hover not rendered");
             Sleep(300);
-            capture(app,card,out/L"music-hover.png",false);
+            const auto glass=capture(app,card,out/L"music-hover.png",false);
+            check(!glass.empty()&&glass.size()==expandedGlass.size(),"missing background samples");
+            double delta=0;
+            for(size_t i=0;i<glass.size();++i)delta+=std::abs(glass[i]-expandedGlass[i]);
+            delta/=glass.size();
+            note("cover layout mean absolute RGB difference = "+std::to_string(delta));
+            check(delta<2.0,"cover mode changed background color");
             check(prop(L"MusicLyricHover")&&!playing()&&meter()==0,"lost paused lyric hover");
             check(app.owns(card)&&PostMessageW(card,WM_MOUSELEAVE,0,0),"leave lyric");
             until([&]{return !prop(L"MusicLyricHover");},"lyric hover not cleared");
@@ -298,6 +392,8 @@ void run(const fs::path& exe,const fs::path& player,const fs::path& out,bool sna
         source.tell(fixture::seek,10600);
         until([&]{return line()==1&&position()>=10000&&position()<15000;},"back to LRC track");
         record("PASS previous from widget");
+        click(app,card,38,36);
+        until([&]{return prop(L"DetailPhase")==1000;},"could not select cover before restart");
         source.close();
         until([&]{return !connected()&&!cover()&&!playing()&&!line()&&!meter()&&!duration();},"disconnected state");
         record("PASS closed player clears state");
@@ -306,6 +402,17 @@ void run(const fs::path& exe,const fs::path& player,const fs::path& out,bool sna
         throw;
     }
     app.close();
+    {
+        Child reopened(exe,data,false);
+        Child source(player,data,true);
+        until([&]{
+            const auto w=reopened.card();
+            return source.root()&&w&&IsWindowVisible(w)&&GetPropW(w,L"MusicConnected")&&GetPropW(w,L"MusicCover");
+        },"restarted fixture has no cover",12000);
+        musicModes(reopened,data,out,false,true);
+        reopened.close();
+        source.close();
+    }
     note("PASS music widget end-to-end");
 }
 }
